@@ -18,6 +18,11 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **157 tools** with the following major additions:
 
+### New (unreleased)
+- **Tool profiles** - `GODOT_MCP_PROFILE`/`GODOT_MCP_TOOLS` trim the advertised/callable tool set (e.g. a 17-tool `dcproto` preset) to cut list_tools token cost for projects that only use a handful of tools.
+- **Structured errors** - game tool failures return machine-readable `{ code, message }` errors (`NOT_RUNNING`, `NOT_CONNECTED`, `TIMEOUT`, `EVAL_COMPILE`, `BAD_ARGS`, `TOOL_DISABLED`) instead of opaque strings.
+- **`game_eval`/`game_screenshot`/`game_key_press` hardening** - safer handling of eval timeouts and key/action dispatch.
+
 ### New in 3.1
 - **`validate_script` autoload resolution** - Script validation now compiles the target through a `SceneTree` at `_initialize()` (after project autoloads are registered) instead of `--check-only` at `_init()`. References to autoload singletons no longer produce false `Identifier not found` errors, while real syntax/type errors are still caught. Verified building a full game whose scripts reference several autoloads.
 - **`manage_input_map` event merging** - Adding a second key to an existing input action now merges it into that action's `events` array (with `physical_keycode` de-duplication) instead of writing a duplicate `actionname=` line, which previously left `project.godot` malformed and silently dropped earlier bindings.
@@ -558,6 +563,12 @@ The server listens on `127.0.0.1:9090` and accepts JSON commands over TCP when t
 | `GODOT_PATH` | Path to the Godot executable (overrides auto-detection) |
 | `DEBUG` | Set to `"true"` for detailed server-side logging |
 | `GODOT_MCP_ALLOWED_DIRS` | Optional. Restrict `run_project` to projects under these roots (`;`, `,`, or `:` separated). When unset, any project path is allowed. |
+| `GODOT_MCP_PROFILE` | Restrict the advertised/callable tool set to a named preset: `full` (default, all 157 tools), `minimal` (7 tools), or `dcproto` (17 tools). Ignored if `GODOT_MCP_TOOLS` is set. |
+| `GODOT_MCP_TOOLS` | Comma-separated explicit tool allowlist, e.g. `run_project,stop_project,game_eval`. Takes precedence over `GODOT_MCP_PROFILE`. |
+
+### Tool profiles
+
+By default the server advertises its full 157-tool catalog to the calling model every session (~26K tokens), even though most projects only ever use a handful of them. Setting `GODOT_MCP_PROFILE` or `GODOT_MCP_TOOLS` trims both the `list_tools` response and tool dispatch to just the tools you actually need — calling a disabled tool returns a `TOOL_DISABLED` structured error instead of running it. Leaving both variables unset preserves today's behavior exactly (all 157 tools, no filtering). See `src/profiles.ts` for the preset definitions.
 
 ## Architecture
 
@@ -573,18 +584,19 @@ The server uses two communication channels:
 |------|-------------|
 | `src/index.ts` | MCP server, tool definitions, and all handlers |
 | `src/utils.ts` | Pure utility functions (parameter mapping, validation, error helpers) |
+| `src/profiles.ts` | Tool profile presets and `GODOT_MCP_TOOLS`/`GODOT_MCP_PROFILE` resolution |
 | `src/scripts/godot_operations.gd` | Headless GDScript operations runner |
 | `src/scripts/mcp_interaction_server.gd` | TCP interaction server autoload |
 | `tests/` | Vitest test suite |
 
 ## Testing
 
-The project uses [Vitest](https://vitest.dev/) with 446 tests across 5 files:
+The project uses [Vitest](https://vitest.dev/) with tests across 5 files:
 
 | File | Tests | What it covers |
 |------|-------|----------------|
 | `tests/utils.test.ts` | 31 | Parameter mappings, normalization, path validation, error responses, version detection |
-| `tests/tool-definitions.test.ts` | 163 | All 155 tools defined, schemas valid, names unique, descriptions < 80 chars |
+| `tests/tool-definitions.test.ts` | 163 | All 157 tools defined, schemas valid, names unique, descriptions < 80 chars |
 | `tests/handlers.test.ts` | 225 | Game command arg transforms, required-param validation, headless op path checks, source structure |
 | `tests/dotnet.test.ts` | 20 | .NET feature flag, .csproj generation, C# script template generation, identifier validation |
 | `tests/validate-script.test.ts` | 12 | GDScript diagnostic parsing + git-changed file collection |

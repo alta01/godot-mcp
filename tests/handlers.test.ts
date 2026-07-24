@@ -1007,9 +1007,12 @@ describe('Handler source structure', () => {
   });
 
   it('gameCommand checks activeProcess and gameConnection', () => {
-    // Verify the gameCommand helper has the guard checks
-    expect(sourceCode).toContain("if (!this.activeProcess) return createErrorResponse('No active Godot process");
-    expect(sourceCode).toContain("if (!this.gameConnection.connected) return createErrorResponse('Not connected");
+    // Verify the gameCommand helper has the guard checks. These now return
+    // structured errors (with a machine-readable `code`) rather than the
+    // generic createErrorResponse, so later tool-profile/error-taxonomy
+    // consumers can distinguish "not running" from "not connected".
+    expect(sourceCode).toContain("if (!this.activeProcess) return createStructuredError('NOT_RUNNING', 'No active Godot process");
+    expect(sourceCode).toContain("if (!this.gameConnection.connected) return createStructuredError('NOT_CONNECTED', 'Not connected");
   });
 
   it('headlessOp validates projectPath and checks project.godot', () => {

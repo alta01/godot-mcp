@@ -30,6 +30,7 @@ import {
   convertCamelToSnakeCase,
   validatePath,
   createErrorResponse,
+  createStructuredError,
   isGodot44OrLater,
   generateGodotProjectFeatures,
   generateCsprojContent,
@@ -40,6 +41,7 @@ import {
   collectGdPaths,
   type OperationParams,
 } from './utils.js';
+import { resolveEnabledTools } from './profiles.js';
 
 // Check if debug mode is enabled
 const DEBUG_MODE: boolean = process.env.DEBUG === 'true';
@@ -550,7 +552,16 @@ class GodotServer {
   }
 
   /**
-   * Send a command to the running game and wait for a response
+   * Send a command to the running game and wait for a response.
+   *
+   * NOTE: a runtime error triggered by the evaluated/dispatched command can
+   * drop the Godot debugger (the engine always runs with `-d`) into a
+   * blocking `debug>` REPL that reads from the child process's stdin. That
+   * REPL doesn't touch this TCP socket directly, but it freezes the game's
+   * main thread while it waits at the prompt, so any in-flight or future
+   * command sent here will simply time out. See gameCommand() below for how
+   * an 'eval' timeout specifically surfaces this and marks the connection
+   * unhealthy so callers get a clear recovery path instead of repeated hangs.
    */
   private async sendGameCommand(command: string, params: Record<string, any> = {}, timeoutMs: number = 10000): Promise<any> {
     if (!this.gameConnection.connected || !this.gameConnection.socket) {
@@ -599,15 +610,34 @@ class GodotServer {
     argsFn: (a: any) => Record<string, any>,
     timeoutMs?: number
   ): Promise<any> {
-    if (!this.activeProcess) return createErrorResponse('No active Godot process. Use run_project first.');
-    if (!this.gameConnection.connected) return createErrorResponse('Not connected to game interaction server.');
+    if (!this.activeProcess) return createStructuredError('NOT_RUNNING', 'No active Godot process. Use run_project first.');
+    if (!this.gameConnection.connected) return createStructuredError('NOT_CONNECTED', 'Not connected to game interaction server.');
     args = normalizeParameters(args || {});
     try {
       const response = await this.sendGameCommand(name, argsFn(args), timeoutMs);
       if (response.error) return createErrorResponse(`${name} failed: ${response.error}`);
       return { content: [{ type: 'text', text: JSON.stringify(response, null, 2) }] };
     } catch (error: any) {
-      return createErrorResponse(`${name} failed: ${error?.message || 'Unknown error'}`);
+      const message = error?.message || 'Unknown error';
+      const timedOut = /timed out/i.test(message);
+      if (name === 'eval' && timedOut) {
+        // See the comment on sendGameCommand(): a runtime error in the
+        // evaluated GDScript can drop the engine into a blocking stdin
+        // debug> REPL. We can't type at that prompt from here, so mark the
+        // connection unhealthy immediately instead of letting every later
+        // call silently time out again.
+        this.gameConnection.connected = false;
+        return createStructuredError(
+          'TIMEOUT',
+          `game_eval timed out (${message}). The Godot engine may be stuck in a debugger break ` +
+            `("debug>" prompt) after a runtime error in the evaluated code. Recover with ` +
+            `stop_project, then run_project.`
+        );
+      }
+      if (timedOut) {
+        return createStructuredError('TIMEOUT', `${name} failed: ${message}`);
+      }
+      return createErrorResponse(`${name} failed: ${message}`);
     }
   }
 
@@ -824,9 +854,24 @@ class GodotServer {
    * Set up the tool handlers for the MCP server
    */
   private setupToolHandlers() {
-    // Define available tools
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: [
+    // Full catalog of tool definitions, built once and shared (via closure)
+    // by both the ListTools and CallTool handlers below so the tool-profile
+    // filter (GODOT_MCP_TOOLS / GODOT_MCP_PROFILE) is applied consistently.
+    // Reusable RGBA color sub-schema for environment/lighting tool params
+    // that previously accepted a bare `{ type: 'object' }` with the shape
+    // only documented in prose.
+    const colorSchema = (description: string) => ({
+      type: 'object',
+      description,
+      properties: {
+        r: { type: 'number', description: 'Red channel (0-1)' },
+        g: { type: 'number', description: 'Green channel (0-1)' },
+        b: { type: 'number', description: 'Blue channel (0-1)' },
+        a: { type: 'number', description: 'Alpha channel (0-1)' },
+      },
+    });
+
+    const allTools: any[] = [
         {
           name: 'launch_editor',
           description: 'Launch Godot editor for a specific project',
@@ -1088,7 +1133,12 @@ class GodotServer {
           description: 'Screenshot the running game (returns base64 PNG)',
           inputSchema: {
             type: 'object',
-            properties: {},
+            properties: {
+              maxDimension: {
+                type: 'integer',
+                description: 'Downscale so the longest side <= this many px; 0/omitted = full size',
+              },
+            },
             required: [],
           },
         },
@@ -1754,10 +1804,10 @@ class GodotServer {
           inputSchema: {
             type: 'object',
             properties: {
-              type: { type: 'string', description: '"button" or "axis"' },
+              type: { type: 'string', enum: ['button', 'axis'], description: 'Input type' },
               index: { type: 'number', description: 'Button or axis index' },
               value: { type: 'number', description: 'Value: 0/1 for buttons, -1.0 to 1.0 for axes' },
-              device: { type: 'number', description: 'Gamepad device index. Default: 0' },
+              device: { type: 'number', description: 'Gamepad device index', default: 0 },
             },
             required: ['type', 'index', 'value'],
           },
@@ -1800,7 +1850,7 @@ class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              action: { type: 'string', description: '"list", "add", or "remove"' },
+              action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'Action to perform' },
               name: { type: 'string', description: 'Autoload name (required for add/remove)' },
               path: { type: 'string', description: 'Script/scene path (required for add, e.g. "res://globals.gd")' },
             },
@@ -1814,10 +1864,10 @@ class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              action: { type: 'string', description: '"list", "add", or "remove"' },
+              action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'Action to perform' },
               actionName: { type: 'string', description: 'Input action name (required for add/remove)' },
               key: { type: 'string', description: 'Key to bind (for add, e.g. "W", "Space")' },
-              deadzone: { type: 'number', description: 'Deadzone for the action. Default: 0.5' },
+              deadzone: { type: 'number', description: 'Deadzone for the action', default: 0.5 },
             },
             required: ['projectPath', 'action'],
           },
@@ -1829,10 +1879,10 @@ class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              action: { type: 'string', description: '"list", "add", or "remove"' },
+              action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'Action to perform' },
               name: { type: 'string', description: 'Preset name (required for add/remove)' },
               platform: { type: 'string', description: 'Platform (for add, e.g. "Windows Desktop", "Linux", "Web")' },
-              runnable: { type: 'boolean', description: 'Whether this preset is runnable. Default: false' },
+              runnable: { type: 'boolean', description: 'Whether this preset is runnable', default: false },
             },
             required: ['projectPath', 'action'],
           },
@@ -1994,18 +2044,26 @@ class GodotServer {
           inputSchema: {
             type: 'object',
             properties: {
-              action: { type: 'string', description: 'Action: get or set. Default: set' },
-              backgroundMode: { type: 'number', description: '0=clear, 1=custom_color, 2=sky, 3=canvas' },
-              backgroundColor: { type: 'object', description: 'Background color {r,g,b,a}' },
-              ambientLightColor: { type: 'object', description: 'Ambient light color {r,g,b,a}' },
+              action: { type: 'string', enum: ['get', 'set'], description: 'Action to perform', default: 'set' },
+              backgroundMode: {
+                type: 'number',
+                enum: [0, 1, 2, 3],
+                description: 'Background: 0=clear, 1=custom_color, 2=sky, 3=canvas',
+              },
+              backgroundColor: colorSchema('Background color'),
+              ambientLightColor: colorSchema('Ambient light color'),
               ambientLightEnergy: { type: 'number', description: 'Ambient light energy' },
               fogEnabled: { type: 'boolean', description: 'Enable fog' },
               fogDensity: { type: 'number', description: 'Fog density' },
-              fogLightColor: { type: 'object', description: 'Fog light color {r,g,b,a}' },
+              fogLightColor: colorSchema('Fog light color'),
               glowEnabled: { type: 'boolean', description: 'Enable glow' },
               glowIntensity: { type: 'number', description: 'Glow intensity' },
               glowBloom: { type: 'number', description: 'Glow bloom' },
-              tonemapMode: { type: 'number', description: '0=linear, 1=reinhardt, 2=filmic, 3=aces' },
+              tonemapMode: {
+                type: 'number',
+                enum: [0, 1, 2, 3],
+                description: 'Tonemap: 0=linear, 1=reinhardt, 2=filmic, 3=aces',
+              },
               ssaoEnabled: { type: 'boolean', description: 'Enable SSAO' },
               ssaoRadius: { type: 'number', description: 'SSAO radius' },
               ssaoIntensity: { type: 'number', description: 'SSAO intensity' },
@@ -3304,12 +3362,30 @@ class GodotServer {
             required: ['projectPath', 'action'],
           },
         },
-      ],
+      ];
+
+    // Resolve the tool-profile filter once at startup. null means "no
+    // filter" (all tools enabled) — the default, backward-compatible
+    // behavior when GODOT_MCP_TOOLS/GODOT_MCP_PROFILE are unset.
+    const allToolNames = allTools.map((tool) => tool.name);
+    const enabledTools = resolveEnabledTools(allToolNames);
+    if (enabledTools) {
+      this.logDebug(`Tool profile active: ${enabledTools.length}/${allToolNames.length} tools enabled`);
+    }
+
+    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: enabledTools ? allTools.filter((tool) => enabledTools.includes(tool.name)) : allTools,
     }));
 
     // Handle tool calls
     this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
       this.logDebug(`Handling tool request: ${request.params.name}`);
+      if (enabledTools && !enabledTools.includes(request.params.name)) {
+        return createStructuredError(
+          'TOOL_DISABLED',
+          `Tool ${request.params.name} is not enabled in the current GODOT_MCP profile.`
+        );
+      }
       switch (request.params.name) {
         case 'launch_editor':
           return await this.handleLaunchEditor(request.params.arguments);
@@ -3340,7 +3416,7 @@ class GodotServer {
         case 'update_project_uids':
           return await this.handleUpdateProjectUids(request.params.arguments);
         case 'game_screenshot':
-          return await this.handleGameScreenshot();
+          return await this.handleGameScreenshot(request.params.arguments);
         case 'game_click':
           return await this.handleGameClick(request.params.arguments);
         case 'game_key_press':
@@ -3771,7 +3847,17 @@ class GodotServer {
       }
 
       this.logDebug(`Running Godot project: ${args.projectPath}`);
-      const process = spawn(this.godotPath!, cmdArgs, { stdio: 'pipe' });
+      // stdin is explicitly 'ignore' (not 'pipe'): the project always runs
+      // with `-d` (GODOT_DEBUG_MODE) so we keep stderr capture for
+      // get_debug_output/game_get_errors, but a runtime error can drop the
+      // engine's script debugger into a blocking `debug>` REPL that reads
+      // from stdin. If stdin were an open pipe, that REPL would sit waiting
+      // for input we never send, and — depending on platform/engine build —
+      // can contribute to wedging later interaction. Giving the child no
+      // stdin at all means that prompt has nothing to block on from our
+      // side; the TCP-based game_eval TIMEOUT handling (see gameCommand)
+      // still detects and reports the stuck-debugger state to the caller.
+      const process = spawn(this.godotPath!, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
       const output: string[] = [];
       const errors: string[] = [];
 
@@ -3838,7 +3924,8 @@ class GodotServer {
    */
   private async handleGetDebugOutput() {
     if (!this.activeProcess) {
-      return createErrorResponse(
+      return createStructuredError(
+        'NOT_RUNNING',
         'No active Godot process.'
       );
     }
@@ -3865,7 +3952,8 @@ class GodotServer {
    */
   private async handleStopProject() {
     if (!this.activeProcess) {
-      return createErrorResponse(
+      return createStructuredError(
+        'NOT_RUNNING',
         'No active Godot process to stop.'
       );
     }
@@ -4585,16 +4673,19 @@ class GodotServer {
   /**
    * Handle the game_screenshot tool
    */
-  private async handleGameScreenshot() {
+  private async handleGameScreenshot(args?: any) {
     if (!this.activeProcess) {
-      return createErrorResponse('No active Godot process. Use run_project first.');
+      return createStructuredError('NOT_RUNNING', 'No active Godot process. Use run_project first.');
     }
     if (!this.gameConnection.connected) {
-      return createErrorResponse('Not connected to game interaction server. Wait a moment and try again.');
+      return createStructuredError('NOT_CONNECTED', 'Not connected to game interaction server. Wait a moment and try again.');
     }
 
+    args = normalizeParameters(args || {});
+    const maxDimension = args.maxDimension || 0;
+
     try {
-      const response = await this.sendGameCommand('screenshot');
+      const response = await this.sendGameCommand('screenshot', { max_dimension: maxDimension });
       if (response.error) {
         return createErrorResponse(`Screenshot failed: ${response.error}`);
       }
@@ -4623,6 +4714,7 @@ class GodotServer {
   private async handleGameKeyPress(args: any) {
     args = args || {};
     if (!args.key && !args.action) return createErrorResponse('Must provide either "key" or "action" parameter.');
+    if (args.key && args.action) return createStructuredError('BAD_ARGS', 'Provide exactly one of "key" or "action", not both.');
     const params: Record<string, any> = {};
     if (args.key) params.key = args.key;
     if (args.action) params.action = args.action;
@@ -5136,7 +5228,7 @@ class GodotServer {
 
   private async handleGameGetErrors() {
     if (!this.activeProcess)
-      return createErrorResponse('No active Godot process. Use run_project first.');
+      return createStructuredError('NOT_RUNNING', 'No active Godot process. Use run_project first.');
     const errors = this.activeProcess.errors.slice(this.lastErrorIndex);
     this.lastErrorIndex = this.activeProcess.errors.length;
     return { content: [{ type: 'text', text: JSON.stringify({ count: errors.length, errors }, null, 2) }] };
@@ -5144,7 +5236,7 @@ class GodotServer {
 
   private async handleGameGetLogs() {
     if (!this.activeProcess)
-      return createErrorResponse('No active Godot process. Use run_project first.');
+      return createStructuredError('NOT_RUNNING', 'No active Godot process. Use run_project first.');
     const logs = this.activeProcess.output.slice(this.lastLogIndex);
     this.lastLogIndex = this.activeProcess.output.length;
     return { content: [{ type: 'text', text: JSON.stringify({ count: logs.length, logs }, null, 2) }] };

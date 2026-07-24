@@ -111,7 +111,7 @@ func _handle_command(json_str: String) -> void:
 	match command:
 		# Async commands (use await)
 		"screenshot":
-			await _cmd_screenshot()
+			await _cmd_screenshot(params)
 		"click":
 			await _cmd_click(params)
 		"key_press":
@@ -356,13 +356,35 @@ func _send_response_raw(data: Dictionary) -> void:
 
 
 # --- Screenshot ---
-func _cmd_screenshot() -> void:
-	# Wait one frame so the viewport is fully rendered
+func _cmd_screenshot(params: Dictionary) -> void:
+	# Force a fresh redraw and wait for it to actually complete before
+	# capturing. In some sandboxed/headless environments a plain
+	# "await process_frame" can still hand back a stale/cached viewport
+	# texture, so we explicitly kick the renderer and wait on its
+	# post-draw signal in addition to the frame await.
 	await get_tree().process_frame
+	RenderingServer.force_draw()
+	await RenderingServer.frame_post_draw
+	await get_tree().process_frame
+
 	var image: Image = get_viewport().get_texture().get_image()
 	if image == null:
 		_send_response({"error": "Failed to capture screenshot"})
 		return
+
+	# Optional downscale to keep payloads small. max_dimension <= 0 means
+	# "full size" (the existing default behavior).
+	var max_dim: int = int(params.get("max_dimension", 0))
+	if max_dim > 0:
+		var width: int = image.get_width()
+		var height: int = image.get_height()
+		var longest_side: int = max(width, height)
+		if longest_side > max_dim:
+			var scale: float = float(max_dim) / float(longest_side)
+			var new_width: int = max(1, roundi(width * scale))
+			var new_height: int = max(1, roundi(height * scale))
+			image.resize(new_width, new_height, Image.INTERPOLATE_LANCZOS)
+
 	var png_buffer: PackedByteArray = image.save_png_to_buffer()
 	var base64_str: String = Marshalls.raw_to_base64(png_buffer)
 	_send_response({
@@ -409,12 +431,32 @@ func _cmd_key_press(params: Dictionary) -> void:
 	var pressed: bool = params.get("pressed", true)
 
 	if action.length() > 0:
-		# Simulate an action press/release
+		# Resolve a key/joypad InputEvent bound to this action and feed it
+		# through Input.parse_input_event, mirroring the 'key' branch below.
+		# Input.action_press/release only updates polled Input state, which
+		# _unhandled_input/_input never see - a real InputEvent is required
+		# for those callbacks to fire.
+		var bound_event: InputEvent = null
+		for evt in InputMap.action_get_events(action):
+			if evt is InputEventKey or evt is InputEventJoypadButton:
+				bound_event = evt
+				break
+
+		if bound_event != null:
+			Input.parse_input_event(_make_action_event(bound_event, pressed))
+			if pressed:
+				# Auto-release after a frame, matching the 'key' branch.
+				await get_tree().process_frame
+				Input.parse_input_event(_make_action_event(bound_event, false))
+			_send_response({"success": true, "action": action, "pressed": pressed, "via": "event"})
+			return
+
+		# No bound key/joypad event found; fall back to polled action state.
 		if pressed:
 			Input.action_press(action)
 		else:
 			Input.action_release(action)
-		_send_response({"success": true, "action": action, "pressed": pressed})
+		_send_response({"success": true, "action": action, "pressed": pressed, "via": "action_state"})
 		return
 
 	if key.length() > 0:
@@ -442,6 +484,19 @@ func _cmd_key_press(params: Dictionary) -> void:
 		return
 
 	_send_response({"error": "Must provide 'key' or 'action' parameter"})
+
+
+# Build a duplicate of an action's bound InputEvent (as returned by
+# InputMap.action_get_events) with its pressed state set, so it can be fed
+# to Input.parse_input_event as a real synthesized event.
+func _make_action_event(template: InputEvent, is_pressed: bool) -> InputEvent:
+	var evt: InputEvent = template.duplicate() as InputEvent
+	if evt is InputEventKey:
+		(evt as InputEventKey).pressed = is_pressed
+	elif evt is InputEventJoypadButton:
+		(evt as InputEventJoypadButton).pressed = is_pressed
+		(evt as InputEventJoypadButton).pressure = 1.0 if is_pressed else 0.0
+	return evt
 
 
 # --- Mouse Move ---
@@ -591,11 +646,68 @@ func _run():
 
 
 func _indent_code(code: String) -> String:
-	var lines: PackedStringArray = code.split("\n")
+	# Normalize the caller's indentation to tabs before prepending our own
+	# wrapper tab below - otherwise space-indented user code ends up mixed
+	# with our tabs and fails to compile with a GDScript parse error.
+	var normalized: String = _normalize_indentation(code)
+	var lines: PackedStringArray = normalized.split("\n")
 	var indented: String = ""
 	for line in lines:
 		indented += "\t" + line + "\n"
 	return indented
+
+
+# Convert a code block's leading indentation to tabs, regardless of whether
+# the caller used spaces, tabs, or a mix. Detects the smallest nonzero run
+# of leading spaces across the block and treats it as one indent level
+# (falls back to 4 if no space-indented line is found). Blank lines are
+# preserved as empty lines rather than indentation being guessed for them.
+func _normalize_indentation(code: String) -> String:
+	var raw_lines: PackedStringArray = code.split("\n")
+
+	var space_unit: int = 0
+	for line in raw_lines:
+		if line.strip_edges().is_empty():
+			continue
+		var leading: int = 0
+		while leading < line.length() and line[leading] == " ":
+			leading += 1
+		# Only lines that start with spaces (not a leading tab) count
+		# toward detecting the space-indent unit.
+		if leading > 0 and (leading >= line.length() or line[leading] != "\t"):
+			if space_unit == 0 or leading < space_unit:
+				space_unit = leading
+	if space_unit == 0:
+		space_unit = 4
+
+	var normalized_lines: PackedStringArray = PackedStringArray()
+	for line in raw_lines:
+		if line.strip_edges().is_empty():
+			normalized_lines.append("")
+			continue
+
+		var i: int = 0
+		var tab_count: int = 0
+		var space_run: int = 0
+		while i < line.length():
+			var ch: String = line[i]
+			if ch == "\t":
+				if space_run > 0:
+					tab_count += roundi(float(space_run) / float(space_unit))
+					space_run = 0
+				tab_count += 1
+				i += 1
+			elif ch == " ":
+				space_run += 1
+				i += 1
+			else:
+				break
+		if space_run > 0:
+			tab_count += roundi(float(space_run) / float(space_unit))
+
+		normalized_lines.append("\t".repeat(tab_count) + line.substr(i))
+
+	return "\n".join(normalized_lines)
 
 
 # --- Get Property ---

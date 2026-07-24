@@ -210,8 +210,34 @@ export function validatePath(path: string): boolean {
   return true;
 }
 
-export function createErrorResponse(message: string): any {
-  console.error(`[SERVER] Error response: ${message}`);
+/**
+ * Small error-code taxonomy for structured error responses. Not exhaustive —
+ * only the central chokepoints (gameCommand pre-checks, sendGameCommand
+ * timeouts, lifecycle boundary, and a couple of explicitly-validated
+ * handlers) use anything other than the generic 'ERROR' code. The 110+
+ * individual game_* handlers keep using createErrorResponse/'ERROR' unless
+ * noted otherwise.
+ */
+export const ErrorCodes = {
+  ERROR: 'ERROR', // generic/unclassified error (createErrorResponse default)
+  NOT_RUNNING: 'NOT_RUNNING', // no active Godot process
+  NOT_CONNECTED: 'NOT_CONNECTED', // game interaction TCP socket is down
+  TIMEOUT: 'TIMEOUT', // a game command did not respond in time
+  EVAL_COMPILE: 'EVAL_COMPILE', // game_eval code failed to compile/run
+  BAD_ARGS: 'BAD_ARGS', // caller supplied invalid/conflicting arguments
+  TOOL_DISABLED: 'TOOL_DISABLED', // tool not present in the active GODOT_MCP profile
+} as const;
+
+export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
+
+/**
+ * Build a structured error response carrying a machine-readable `code` in
+ * addition to the human-readable text content. Superset of the plain
+ * { content, isError } shape returned by createErrorResponse, so existing
+ * callers that only look at `.content`/`.isError` are unaffected.
+ */
+export function createStructuredError(code: string, message: string): any {
+  console.error(`[SERVER] Error response [${code}]: ${message}`);
 
   return {
     content: [
@@ -221,7 +247,12 @@ export function createErrorResponse(message: string): any {
       },
     ],
     isError: true,
+    code,
   };
+}
+
+export function createErrorResponse(message: string): any {
+  return createStructuredError(ErrorCodes.ERROR, message);
 }
 
 export function isGodot44OrLater(version: string): boolean {
