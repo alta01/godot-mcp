@@ -9,14 +9,25 @@ var _client: StreamPeerTCP
 var _buffer: String = ""
 var _busy: bool = false
 var _busy_since: float = 0.0
-const PORT: int = 9090
-const BUSY_TIMEOUT: float = 30.0
+var _current_id: Variant = null
+# Not a const: read from GODOT_MCP_PORT at _ready() so two instances on one
+# machine (e.g. an editor-run project and an MCP-driven one) can each bind a
+# distinct port instead of colliding on 9090.
+var PORT: int = 9090
+const BUSY_TIMEOUT: float = 120.0
+# Bumped whenever the wire protocol or a command's response shape changes, so
+# the TS server can detect a stale/mismatched bridge copy via the "hello"
+# command instead of silently misinterpreting responses.
+const BRIDGE_VERSION: String = "2026.08.1"
 var _key_map: Dictionary
 var _held_keys: Dictionary = {}
 
 func _ready() -> void:
 	# Ensure MCP server keeps processing even when game is paused
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	var port_env: String = OS.get_environment("GODOT_MCP_PORT")
+	if port_env != "" and port_env.is_valid_int():
+		PORT = int(port_env)
 	_init_key_map()
 	_server = TCPServer.new()
 	var err: int = _server.listen(PORT, "127.0.0.1")
@@ -37,6 +48,7 @@ func _process(_delta: float) -> void:
 			push_warning("McpInteractionServer: _busy flag stuck for %.1fs, force-resetting" % elapsed)
 			_busy = false
 			_busy_since = 0.0
+			_current_id = null
 
 	# Accept new connections
 	if _server.is_connection_available():
@@ -60,6 +72,7 @@ func _process(_delta: float) -> void:
 		_buffer = ""
 		_busy = false
 		_busy_since = 0.0
+		_current_id = null
 		return
 
 	if status != StreamPeerTCP.STATUS_CONNECTED:
@@ -82,22 +95,25 @@ func _process(_delta: float) -> void:
 
 
 func _handle_command(json_str: String) -> void:
-	if _busy:
-		_send_response_raw({"error": "Server busy processing another command. Try again."})
-		return
-	_busy = true
-	_busy_since = Time.get_ticks_msec() / 1000.0
-
 	var json: JSON = JSON.new()
 	var parse_err: int = json.parse(json_str)
 	if parse_err != OK:
-		_send_response({"error": "Invalid JSON: %s" % json.get_error_message()})
+		_send_response_raw({"error": "Invalid JSON: %s" % json.get_error_message()})
 		return
 
 	var data: Variant = json.data
 	if not data is Dictionary:
-		_send_response({"error": "Expected JSON object"})
+		_send_response_raw({"error": "Expected JSON object"})
 		return
+
+	var req_id: Variant = data.get("id", null)
+
+	if _busy:
+		_send_response_raw({"error": "Server busy processing another command. Try again.", "id": req_id})
+		return
+	_busy = true
+	_busy_since = Time.get_ticks_msec() / 1000.0
+	_current_id = req_id
 
 	var command: String = data.get("command", "")
 	var params: Dictionary = data.get("params", {})
@@ -105,22 +121,32 @@ func _handle_command(json_str: String) -> void:
 	match command:
 		# Async commands (use await)
 		"screenshot":
-			await _cmd_screenshot()
+			await _cmd_screenshot(params)
 		"click":
 			await _cmd_click(params)
 		"key_press":
 			await _cmd_key_press(params)
+		"press_and_observe":
+			await _cmd_press_and_observe(params)
 		"eval":
 			await _cmd_eval(params)
 		"wait":
 			await _cmd_wait(params)
+		"measure":
+			await _cmd_measure(params)
+		"await_condition":
+			await _cmd_await_condition(params)
 		# Sync commands
+		"hello":
+			_cmd_hello()
 		"mouse_move":
 			_cmd_mouse_move(params)
 		"get_ui_elements":
 			_cmd_get_ui_elements()
 		"get_scene_tree":
-			_cmd_get_scene_tree()
+			_cmd_get_scene_tree(params)
+		"probe":
+			_cmd_probe(params)
 		"get_property":
 			_cmd_get_property(params)
 		"set_property":
@@ -322,6 +348,10 @@ func _handle_command(json_str: String) -> void:
 			_cmd_render_settings(params)
 		"resource":
 			_cmd_resource(params)
+		"video":
+			_cmd_video(params)
+		"terrain":
+			_cmd_terrain(params)
 		_:
 			_send_response({"error": "Unknown command: %s" % command})
 
@@ -330,6 +360,9 @@ func _handle_command(json_str: String) -> void:
 func _send_response(data: Dictionary) -> void:
 	_busy = false
 	_busy_since = 0.0
+	if _current_id != null and not data.has("id"):
+		data["id"] = _current_id
+	_current_id = null
 	_send_response_raw(data)
 
 
@@ -343,13 +376,54 @@ func _send_response_raw(data: Dictionary) -> void:
 
 
 # --- Screenshot ---
-func _cmd_screenshot() -> void:
-	# Wait one frame so the viewport is fully rendered
+func _cmd_screenshot(params: Dictionary) -> void:
+	# Force a fresh redraw and wait for it to actually complete before
+	# capturing. In some sandboxed/headless environments a plain
+	# "await process_frame" can still hand back a stale/cached viewport
+	# texture, so we explicitly kick the renderer and wait on its
+	# post-draw signal in addition to the frame await.
 	await get_tree().process_frame
+	RenderingServer.force_draw()
+	await RenderingServer.frame_post_draw
+	await get_tree().process_frame
+
 	var image: Image = get_viewport().get_texture().get_image()
 	if image == null:
 		_send_response({"error": "Failed to capture screenshot"})
 		return
+
+	# Optional downscale to keep payloads small. max_dimension <= 0 means
+	# "full size" (the existing default behavior).
+	var max_dim: int = int(params.get("max_dimension", 0))
+	if max_dim > 0:
+		var width: int = image.get_width()
+		var height: int = image.get_height()
+		var longest_side: int = max(width, height)
+		if longest_side > max_dim:
+			var scale: float = float(max_dim) / float(longest_side)
+			var new_width: int = max(1, roundi(width * scale))
+			var new_height: int = max(1, roundi(height * scale))
+			image.resize(new_width, new_height, Image.INTERPOLATE_LANCZOS)
+
+	# path: write to disk and return a reference (md5 + size) instead of a
+	# base64 payload, for callers that don't need the pixels back over MCP -
+	# e.g. game_probe's save_shot-style expect{} grading.
+	var path: String = str(params.get("path", ""))
+	if path != "":
+		var err: int = image.save_png(path)
+		if err != OK:
+			_send_response({"error": "Failed to save screenshot to %s (error %d)" % [path, err]})
+			return
+		_send_response({
+			"success": true,
+			"path": path,
+			"bytes": FileAccess.get_file_as_bytes(path).size(),
+			"md5": FileAccess.get_md5(path),
+			"width": image.get_width(),
+			"height": image.get_height()
+		})
+		return
+
 	var png_buffer: PackedByteArray = image.save_png_to_buffer()
 	var base64_str: String = Marshalls.raw_to_base64(png_buffer)
 	_send_response({
@@ -396,12 +470,32 @@ func _cmd_key_press(params: Dictionary) -> void:
 	var pressed: bool = params.get("pressed", true)
 
 	if action.length() > 0:
-		# Simulate an action press/release
+		# Resolve a key/joypad InputEvent bound to this action and feed it
+		# through Input.parse_input_event, mirroring the 'key' branch below.
+		# Input.action_press/release only updates polled Input state, which
+		# _unhandled_input/_input never see - a real InputEvent is required
+		# for those callbacks to fire.
+		var bound_event: InputEvent = null
+		for evt in InputMap.action_get_events(action):
+			if evt is InputEventKey or evt is InputEventJoypadButton:
+				bound_event = evt
+				break
+
+		if bound_event != null:
+			Input.parse_input_event(_make_action_event(bound_event, pressed))
+			if pressed:
+				# Auto-release after a frame, matching the 'key' branch.
+				await get_tree().process_frame
+				Input.parse_input_event(_make_action_event(bound_event, false))
+			_send_response({"success": true, "action": action, "pressed": pressed, "via": "event"})
+			return
+
+		# No bound key/joypad event found; fall back to polled action state.
 		if pressed:
 			Input.action_press(action)
 		else:
 			Input.action_release(action)
-		_send_response({"success": true, "action": action, "pressed": pressed})
+		_send_response({"success": true, "action": action, "pressed": pressed, "via": "action_state"})
 		return
 
 	if key.length() > 0:
@@ -429,6 +523,122 @@ func _cmd_key_press(params: Dictionary) -> void:
 		return
 
 	_send_response({"error": "Must provide 'key' or 'action' parameter"})
+
+
+# Build a duplicate of an action's bound InputEvent (as returned by
+# InputMap.action_get_events) with its pressed state set, so it can be fed
+# to Input.parse_input_event as a real synthesized event.
+func _make_action_event(template: InputEvent, is_pressed: bool) -> InputEvent:
+	var evt: InputEvent = template.duplicate() as InputEvent
+	if evt is InputEventKey:
+		(evt as InputEventKey).pressed = is_pressed
+	elif evt is InputEventJoypadButton:
+		(evt as InputEventJoypadButton).pressed = is_pressed
+		(evt as InputEventJoypadButton).pressure = 1.0 if is_pressed else 0.0
+	return evt
+
+
+func _key_event(key: String, pressed: bool) -> InputEventKey:
+	var event: InputEventKey = InputEventKey.new()
+	var keycode: int = _string_to_keycode(key)
+	event.keycode = keycode as Key
+	event.physical_keycode = keycode as Key
+	event.pressed = pressed
+	return event
+
+
+# --- Press and Observe: dispatch a real input event, sample an expression
+# every frame across the press/release edges ---
+# Round-trip latency (~200-270 frames/call) makes a just_pressed edge
+# invisible to a caller polling with separate game_eval calls - by the time
+# the next call runs, the one-frame-only just_pressed flag is long gone.
+# This drives the press/release and samples `observe` in the same in-engine
+# loop, so the whole edge is captured in one call.
+func _cmd_press_and_observe(params: Dictionary) -> void:
+	var action: String = params.get("action", "")
+	var key: String = params.get("key", "")
+	if action.is_empty() and key.is_empty():
+		_send_response({"error": "Must provide 'key' or 'action' parameter"})
+		return
+	if not action.is_empty() and not key.is_empty():
+		_send_response({"error": "Provide exactly one of 'key' or 'action', not both"})
+		return
+	if key.length() > 0 and _string_to_keycode(key) == KEY_NONE:
+		_send_response({"error": "Unknown key: %s" % key})
+		return
+
+	var hold_frames: int = clampi(int(params.get("hold_frames", 1)), 1, 60)
+	var observe_frames: int = clampi(int(params.get("observe_frames", 10)), hold_frames + 1, 120)
+	var observe_expr: String = str(params.get("observe", ""))
+
+	var observer_node: Node = null
+	if observe_expr != "":
+		var script_source: String = """extends Node
+
+func execute():
+	return (%s)
+""" % [observe_expr]
+		var observer_script: GDScript = GDScript.new()
+		observer_script.source_code = script_source
+		var err: int = observer_script.reload()
+		if err != OK:
+			_send_response({"error": "Failed to compile GDScript (error %d). Check syntax." % err})
+			return
+		observer_node = Node.new()
+		observer_node.set_script(observer_script)
+		observer_node.process_mode = Node.PROCESS_MODE_ALWAYS
+		add_child(observer_node)
+
+	# Resolve the same real InputEvent path _cmd_key_press uses for actions,
+	# so this observes exactly what a real press dispatch produces - not the
+	# polled Input.action_press() state that _unhandled_input never sees.
+	var bound_event: InputEvent = null
+	if not action.is_empty():
+		for evt in InputMap.action_get_events(action):
+			if evt is InputEventKey or evt is InputEventJoypadButton:
+				bound_event = evt
+				break
+
+	var series: Array = []
+	var press_frame_index: int = -1
+	var release_frame_index: int = -1
+
+	for frame_i in observe_frames:
+		if frame_i == 0:
+			if not action.is_empty():
+				if bound_event != null:
+					Input.parse_input_event(_make_action_event(bound_event, true))
+				else:
+					Input.action_press(action)
+			else:
+				Input.parse_input_event(_key_event(key, true))
+			press_frame_index = frame_i
+		elif frame_i == hold_frames:
+			if not action.is_empty():
+				if bound_event != null:
+					Input.parse_input_event(_make_action_event(bound_event, false))
+				else:
+					Input.action_release(action)
+			else:
+				Input.parse_input_event(_key_event(key, false))
+			release_frame_index = frame_i
+
+		var sample: Variant = null
+		if observer_node != null:
+			sample = observer_node.execute()
+		series.append(_variant_to_json(sample))
+
+		await get_tree().process_frame
+
+	if observer_node != null:
+		observer_node.queue_free()
+
+	_send_response({
+		"success": true,
+		"press_frame_index": press_frame_index,
+		"release_frame_index": release_frame_index,
+		"series": series,
+	})
 
 
 # --- Mouse Move ---
@@ -482,22 +692,105 @@ func _collect_ui_elements(node: Node, elements: Array) -> void:
 
 
 # --- Get Scene Tree ---
-func _cmd_get_scene_tree() -> void:
-	var tree: Dictionary = _build_tree_node(get_tree().root)
-	_send_response({"success": true, "tree": tree})
+func _cmd_hello() -> void:
+	_send_response({
+		"success": true,
+		"bridge_version": BRIDGE_VERSION,
+		"pid": OS.get_process_id(),
+		"project_name": ProjectSettings.get_setting("application/config/name", ""),
+	})
 
 
-func _build_tree_node(node: Node) -> Dictionary:
+func _cmd_get_scene_tree(params: Dictionary) -> void:
+	var root_path: String = params.get("root", "")
+	var max_depth: int = int(params.get("max_depth", 5))
+	var max_nodes: int = int(params.get("max_nodes", 500))
+
+	var root_node: Node = get_tree().root
+	if root_path != "":
+		root_node = get_tree().root.get_node_or_null(root_path)
+		if root_node == null:
+			_send_response({"error": "Node not found: %s" % root_path})
+			return
+
+	# GDScript has no by-reference primitives, so the running node count and
+	# truncation flag are boxed in single-element Arrays and mutated in place
+	# across the recursive calls.
+	var node_count: Array = [0]
+	var truncated: Array = [false]
+	var tree: Dictionary = _build_tree_node(root_node, 0, max_depth, max_nodes, node_count, truncated)
+	_send_response({"success": true, "tree": tree, "truncated": truncated[0], "node_count": node_count[0]})
+
+
+func _build_tree_node(node: Node, depth: int, max_depth: int, max_nodes: int, node_count: Array, truncated: Array) -> Dictionary:
+	node_count[0] += 1
 	var info: Dictionary = {
 		"name": node.name,
 		"type": node.get_class(),
 	}
+	if depth >= max_depth:
+		if node.get_child_count() > 0:
+			info["children_truncated"] = true
+			truncated[0] = true
+		return info
 	var children_arr: Array = []
 	for child in node.get_children():
-		children_arr.append(_build_tree_node(child))
+		if node_count[0] >= max_nodes:
+			truncated[0] = true
+			break
+		children_arr.append(_build_tree_node(child, depth + 1, max_depth, max_nodes, node_count, truncated))
 	if children_arr.size() > 0:
 		info["children"] = children_arr
 	return info
+
+
+# --- Probe: delegate to a project-provided batched-snapshot script ---
+# Deliberately game-agnostic: this bridge is shared across projects, so it
+# only knows the calling convention (a static mcp_probe(tree, method, args)
+# entrypoint), never the project's own state shape. See the game repo's
+# scripts/qa_probe.gd for an example entrypoint and its dispatch table.
+func _cmd_probe(params: Dictionary) -> void:
+	var script_path: String = params.get("script", "res://scripts/qa_probe.gd")
+	var method: String = params.get("method", "")
+	var probe_args: Dictionary = params.get("args", {})
+
+	if method.is_empty():
+		_send_response({"error": "method is required"})
+		return
+
+	if not ResourceLoader.exists(script_path):
+		_send_response({"error": "Probe script not found: %s" % script_path})
+		return
+
+	var script: Script = load(script_path)
+	if script == null:
+		_send_response({"error": "Failed to load probe script: %s" % script_path})
+		return
+
+	var has_entrypoint: bool = false
+	for m in script.get_script_method_list():
+		if m.get("name", "") == "mcp_probe":
+			has_entrypoint = true
+			break
+	if not has_entrypoint:
+		_send_response({"error": "Invalid probe script (no mcp_probe(tree, method, args) entrypoint): %s" % script_path})
+		return
+
+	var result: Variant = script.call("mcp_probe", get_tree(), method, probe_args)
+	if typeof(result) != TYPE_DICTIONARY:
+		_send_response({"error": "mcp_probe() must return a Dictionary, got %s" % type_string(typeof(result))})
+		return
+
+	# Only a String "error" key is treated as a dispatch-level failure (this
+	# entrypoint's own convention) - a probe's own Dictionary may legitimately
+	# have an unrelated "error" field (e.g. save_shot()'s PNG save Error
+	# code), which must pass through untouched as part of a successful result.
+	var result_dict: Dictionary = result
+	if result_dict.has("error") and typeof(result_dict["error"]) == TYPE_STRING and not (result_dict["error"] as String).is_empty():
+		_send_response({"error": result_dict["error"]})
+		return
+
+	_send_response({"success": true, "result": _variant_to_json(result_dict)})
 
 
 # --- Key String to Keycode ---
@@ -544,6 +837,18 @@ func _cmd_eval(params: Dictionary) -> void:
 		_send_response({"error": "No code provided"})
 		return
 
+	var outcome: Dictionary = await _eval_expr(code)
+	if not outcome.get("success", false):
+		_send_response({"error": outcome.get("error", "eval failed")})
+		return
+	_send_response({"success": true, "result": _variant_to_json(outcome.get("value"))})
+
+
+# Shared eval core: compiles `code` as a coroutine body, runs it, and returns
+# {success, value} or {success: false, error}. Factored out of _cmd_eval so
+# game_measure's expr_before/expr_after can reuse the exact same compile/run
+# path (and error message shape) without duplicating it.
+func _eval_expr(code: String) -> Dictionary:
 	# Wrap user code in a function so we can capture the return value
 	var script_source: String = """extends Node
 
@@ -560,8 +865,7 @@ func _run():
 	script.source_code = script_source
 	var err: int = script.reload()
 	if err != OK:
-		_send_response({"error": "Failed to compile GDScript (error %d). Check syntax." % err})
-		return
+		return {"success": false, "error": "Failed to compile GDScript (error %d). Check syntax." % err}
 
 	var temp_node: Node = Node.new()
 	temp_node.set_script(script)
@@ -574,15 +878,72 @@ func _run():
 		result = await temp_node.execute()
 
 	temp_node.queue_free()
-	_send_response({"success": true, "result": _variant_to_json(result)})
+	return {"success": true, "value": result}
 
 
 func _indent_code(code: String) -> String:
-	var lines: PackedStringArray = code.split("\n")
+	# Normalize the caller's indentation to tabs before prepending our own
+	# wrapper tab below - otherwise space-indented user code ends up mixed
+	# with our tabs and fails to compile with a GDScript parse error.
+	var normalized: String = _normalize_indentation(code)
+	var lines: PackedStringArray = normalized.split("\n")
 	var indented: String = ""
 	for line in lines:
 		indented += "\t" + line + "\n"
 	return indented
+
+
+# Convert a code block's leading indentation to tabs, regardless of whether
+# the caller used spaces, tabs, or a mix. Detects the smallest nonzero run
+# of leading spaces across the block and treats it as one indent level
+# (falls back to 4 if no space-indented line is found). Blank lines are
+# preserved as empty lines rather than indentation being guessed for them.
+func _normalize_indentation(code: String) -> String:
+	var raw_lines: PackedStringArray = code.split("\n")
+
+	var space_unit: int = 0
+	for line in raw_lines:
+		if line.strip_edges().is_empty():
+			continue
+		var leading: int = 0
+		while leading < line.length() and line[leading] == " ":
+			leading += 1
+		# Only lines that start with spaces (not a leading tab) count
+		# toward detecting the space-indent unit.
+		if leading > 0 and (leading >= line.length() or line[leading] != "\t"):
+			if space_unit == 0 or leading < space_unit:
+				space_unit = leading
+	if space_unit == 0:
+		space_unit = 4
+
+	var normalized_lines: PackedStringArray = PackedStringArray()
+	for line in raw_lines:
+		if line.strip_edges().is_empty():
+			normalized_lines.append("")
+			continue
+
+		var i: int = 0
+		var tab_count: int = 0
+		var space_run: int = 0
+		while i < line.length():
+			var ch: String = line[i]
+			if ch == "\t":
+				if space_run > 0:
+					tab_count += roundi(float(space_run) / float(space_unit))
+					space_run = 0
+				tab_count += 1
+				i += 1
+			elif ch == " ":
+				space_run += 1
+				i += 1
+			else:
+				break
+		if space_run > 0:
+			tab_count += roundi(float(space_run) / float(space_unit))
+
+		normalized_lines.append("\t".repeat(tab_count) + line.substr(i))
+
+	return "\n".join(normalized_lines)
 
 
 # --- Get Property ---
@@ -660,45 +1021,57 @@ func _cmd_get_node_info(params: Dictionary) -> void:
 		_send_response({"error": "Node not found: %s" % node_path})
 		return
 
-	var properties: Array = []
-	for prop in node.get_property_list():
-		var prop_dict: Dictionary = prop
-		if prop_dict.get("usage", 0) & PROPERTY_USAGE_EDITOR:
-			properties.append({
-				"name": prop_dict.get("name", ""),
-				"type": prop_dict.get("type", 0),
-				"value": _variant_to_json(node.get(prop_dict.get("name", "")))
-			})
+	# Default to just the cheap parts (basics + children); properties/signals/
+	# methods are opt-in via include, since those are the bulk of a full dump.
+	var include: Variant = params.get("include", ["children"])
+	if typeof(include) != TYPE_ARRAY:
+		include = ["children"]
 
-	var signals: Array = []
-	for sig in node.get_signal_list():
-		var sig_dict: Dictionary = sig
-		signals.append(sig_dict.get("name", ""))
-
-	var methods: Array = []
-	for m in node.get_method_list():
-		var m_dict: Dictionary = m
-		if not str(m_dict.get("name", "")).begins_with("_"):
-			methods.append(m_dict.get("name", ""))
-
-	var children: Array = []
-	for child in node.get_children():
-		children.append({
-			"name": child.name,
-			"type": child.get_class(),
-			"path": str(child.get_path())
-		})
-
-	_send_response({
+	var result: Dictionary = {
 		"success": true,
 		"class": node.get_class(),
 		"name": node.name,
 		"path": str(node.get_path()),
-		"properties": properties,
-		"signals": signals,
-		"methods": methods,
-		"children": children
-	})
+	}
+
+	if include.has("properties"):
+		var properties: Array = []
+		for prop in node.get_property_list():
+			var prop_dict: Dictionary = prop
+			if prop_dict.get("usage", 0) & PROPERTY_USAGE_EDITOR:
+				properties.append({
+					"name": prop_dict.get("name", ""),
+					"type": prop_dict.get("type", 0),
+					"value": _variant_to_json(node.get(prop_dict.get("name", "")))
+				})
+		result["properties"] = properties
+
+	if include.has("signals"):
+		var signals: Array = []
+		for sig in node.get_signal_list():
+			var sig_dict: Dictionary = sig
+			signals.append(sig_dict.get("name", ""))
+		result["signals"] = signals
+
+	if include.has("methods"):
+		var methods: Array = []
+		for m in node.get_method_list():
+			var m_dict: Dictionary = m
+			if not str(m_dict.get("name", "")).begins_with("_"):
+				methods.append(m_dict.get("name", ""))
+		result["methods"] = methods
+
+	if include.has("children"):
+		var children: Array = []
+		for child in node.get_children():
+			children.append({
+				"name": child.name,
+				"type": child.get_class(),
+				"path": str(child.get_path())
+			})
+		result["children"] = children
+
+	_send_response(result)
 
 
 # --- Instantiate Scene ---
@@ -783,9 +1156,167 @@ func _cmd_get_performance(_params: Dictionary) -> void:
 # --- Wait N Frames ---
 func _cmd_wait(params: Dictionary) -> void:
 	var frames: int = int(params.get("frames", 1))
+	var frame_type: String = str(params.get("frame_type", "render")).to_lower()
+	var use_physics: bool = frame_type == "physics" or bool(params.get("physics", false))
 	for i in frames:
-		await get_tree().process_frame
-	_send_response({"success": true, "waited_frames": frames})
+		if use_physics:
+			await get_tree().physics_frame
+		else:
+			await get_tree().process_frame
+	_send_response({"success": true, "waited_frames": frames, "frame_type": "physics" if use_physics else "render"})
+
+
+# --- Measure: before/after over N physics frames, in one round trip ---
+# Solves the round-trip-latency blind spot: at ~200-270 physics frames per
+# MCP call, a caller sampling before/after in two separate calls is really
+# measuring "however long the round trip took", not the window it asked for.
+func _cmd_measure(params: Dictionary) -> void:
+	var physics_frames: int = clampi(int(params.get("physics_frames", 30)), 1, 3600)
+	var expr_before: String = str(params.get("expr_before", ""))
+	var expr_after: String = str(params.get("expr_after", ""))
+	var requested_time_scale: Variant = params.get("time_scale", null)
+	var metrics: Array = params.get("metrics", [])
+	if metrics.is_empty():
+		metrics = ["fps", "frame_time", "physics_frame_time", "memory_static", "object_count"]
+
+	var original_time_scale: float = Engine.time_scale
+	if requested_time_scale != null:
+		Engine.time_scale = float(requested_time_scale)
+
+	var before_value: Variant = null
+	if expr_before != "":
+		var before_outcome: Dictionary = await _eval_expr(expr_before)
+		if not before_outcome.get("success", false):
+			if requested_time_scale != null:
+				Engine.time_scale = original_time_scale
+			_send_response({"error": before_outcome.get("error", "expr_before failed")})
+			return
+		before_value = before_outcome.get("value")
+
+	# Performance's first sample right after a time_scale change or scene
+	# transition is frequently poisoned (it reflects timing from before the
+	# change took effect) - one throwaway physics_frame await lets it settle
+	# before the real "before" sample is taken.
+	await get_tree().physics_frame
+	var metrics_before: Dictionary = _sample_metrics(metrics)
+
+	for i in physics_frames:
+		await get_tree().physics_frame
+
+	var metrics_after: Dictionary = _sample_metrics(metrics)
+
+	var after_value: Variant = null
+	if expr_after != "":
+		var after_outcome: Dictionary = await _eval_expr(expr_after)
+		if not after_outcome.get("success", false):
+			if requested_time_scale != null:
+				Engine.time_scale = original_time_scale
+			_send_response({"error": after_outcome.get("error", "expr_after failed")})
+			return
+		after_value = after_outcome.get("value")
+
+	if requested_time_scale != null:
+		Engine.time_scale = original_time_scale
+
+	var deltas: Dictionary = {}
+	for key in metrics_before:
+		deltas[key] = metrics_after[key] - metrics_before[key]
+
+	_send_response({
+		"success": true,
+		"physics_frames": physics_frames,
+		"before": _variant_to_json(before_value),
+		"after": _variant_to_json(after_value),
+		"metrics_before": metrics_before,
+		"metrics_after": metrics_after,
+		"metrics_delta": deltas,
+	})
+
+
+func _sample_metrics(names: Array) -> Dictionary:
+	var monitor_map: Dictionary = {
+		"fps": Performance.TIME_FPS,
+		"frame_time": Performance.TIME_PROCESS,
+		"physics_frame_time": Performance.TIME_PHYSICS_PROCESS,
+		"memory_static": Performance.MEMORY_STATIC,
+		"memory_static_max": Performance.MEMORY_STATIC_MAX,
+		"object_count": Performance.OBJECT_COUNT,
+		"object_node_count": Performance.OBJECT_NODE_COUNT,
+		"object_orphan_node_count": Performance.OBJECT_ORPHAN_NODE_COUNT,
+		"render_total_objects": Performance.RENDER_TOTAL_OBJECTS_IN_FRAME,
+		"render_total_draw_calls": Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME,
+	}
+	var out: Dictionary = {}
+	for name in names:
+		var key: String = str(name)
+		if monitor_map.has(key):
+			out[key] = Performance.get_monitor(monitor_map[key])
+	return out
+
+
+# --- Await: poll a boolean condition every frame until truthy or timeout ---
+# Replaces game_wait-based polling loops (N calls, each paying the full
+# round-trip cost) with one call that polls in-engine and returns as soon as
+# the condition is true. `condition` is a single expression (not a full
+# code block like eval's `code`) evaluated synchronously every frame - it
+# must not itself await, or the per-frame poll stops being cheap.
+func _cmd_await_condition(params: Dictionary) -> void:
+	var condition: String = str(params.get("condition", ""))
+	if condition.is_empty():
+		_send_response({"error": "condition is required"})
+		return
+
+	var timeout_ms: int = clampi(int(params.get("timeout_ms", 10000)), 1, 30000)
+	var poll: String = str(params.get("poll", "frame")).to_lower()
+	var use_physics: bool = poll == "physics"
+
+	var script_source: String = """extends Node
+
+func execute():
+	return (%s)
+""" % [condition]
+
+	var script: GDScript = GDScript.new()
+	script.source_code = script_source
+	var err: int = script.reload()
+	if err != OK:
+		_send_response({"error": "Failed to compile GDScript (error %d). Check syntax." % err})
+		return
+
+	var temp_node: Node = Node.new()
+	temp_node.set_script(script)
+	temp_node.process_mode = Node.PROCESS_MODE_ALWAYS
+	add_child(temp_node)
+
+	var start_ms: int = Time.get_ticks_msec()
+	var elapsed_frames: int = 0
+	var satisfied: bool = false
+	var value: Variant = null
+
+	while true:
+		value = temp_node.execute()
+		# GDScript's own truthy rules (matches `if value:`), not bool(value) -
+		# the latter throws on types like String/Array/null instead of just
+		# treating them as falsy/truthy.
+		satisfied = true if value else false
+		if satisfied:
+			break
+		if Time.get_ticks_msec() - start_ms >= timeout_ms:
+			break
+		if use_physics:
+			await get_tree().physics_frame
+		else:
+			await get_tree().process_frame
+		elapsed_frames += 1
+
+	temp_node.queue_free()
+	_send_response({
+		"success": true,
+		"satisfied": satisfied,
+		"elapsed_frames": elapsed_frames,
+		"elapsed_ms": Time.get_ticks_msec() - start_ms,
+		"value": _variant_to_json(value),
+	})
 
 
 # --- Helper: Convert Godot Variant to JSON-safe value ---
@@ -891,6 +1422,12 @@ func _variant_to_json(value: Variant) -> Variant:
 func _json_to_variant(value: Variant, type_hint: String = "") -> Variant:
 	if value == null:
 		return null
+	if value is String and type_hint != "" and type_hint != "String":
+		var trimmed: String = (value as String).strip_edges()
+		if trimmed.begins_with("{") or trimmed.begins_with("["):
+			var parser: JSON = JSON.new()
+			if parser.parse(trimmed) == OK:
+				value = parser.data
 	if value is Dictionary:
 		var dict: Dictionary = value
 		# Explicit type hints take priority
@@ -1157,7 +1694,12 @@ func _cmd_tween_property(params: Dictionary) -> void:
 	var ease_type: int = int(params.get("ease_type", 2))  # Tween.EASE_IN_OUT
 
 	var tween: Tween = create_tween()
-	tween.tween_property(node, property, final_value, duration).set_trans(trans_type).set_ease(ease_type)
+	var tweener: PropertyTweener = tween.tween_property(node, property, final_value, duration)
+	if tweener == null:
+		tween.kill()
+		_send_response({"error": "tween_property failed: value type does not match property '%s' on %s" % [property, node.get_class()]})
+		return
+	tweener.set_trans(trans_type).set_ease(ease_type)
 	_send_response({"success": true, "node": node_path, "property": property, "duration": duration})
 
 
@@ -2546,7 +3088,7 @@ func _cmd_ui_theme(params: Dictionary) -> void:
 		applied.append("constant:" + name)
 
 	# Font size overrides
-	var font_sizes: Dictionary = overrides.get("font_sizes", {})
+	var font_sizes: Dictionary = overrides.get("fontSizes", overrides.get("font_sizes", {}))
 	for name in font_sizes:
 		ctrl.add_theme_font_size_override(name, int(font_sizes[name]))
 		applied.append("font_size:" + name)
@@ -2815,12 +3357,35 @@ func _cmd_rpc(params: Dictionary) -> void:
 		return
 	var action: String = params.get("action", "call")
 	var method: String = params.get("method", "")
+	if method.is_empty():
+		_send_response({"error": "method is required"})
+		return
 	if action == "call":
 		var args: Array = params.get("args", [])
 		node.rpc(method, args)
 		_send_response({"success": true, "action": "call", "method": method})
+	elif action == "configure":
+		var config: Dictionary = {}
+		if params.has("mode"):
+			var m: Variant = params["mode"]
+			if m is String:
+				match (m as String).to_lower():
+					"any_peer": config["rpc_mode"] = MultiplayerAPI.RPC_MODE_ANY_PEER
+					"authority": config["rpc_mode"] = MultiplayerAPI.RPC_MODE_AUTHORITY
+			else:
+				config["rpc_mode"] = int(m)
+		if params.has("sync"):
+			var sync_val: Variant = params["sync"]
+			if sync_val is String:
+				config["call_local"] = (sync_val as String).to_lower() == "call_local"
+			else:
+				config["call_local"] = bool(sync_val)
+		if params.has("channel"):
+			config["channel"] = int(params["channel"])
+		node.rpc_config(method, config)
+		_send_response({"success": true, "action": "configure", "method": method, "config": config})
 	else:
-		_send_response({"success": true, "action": action, "method": method})
+		_send_response({"error": "Unknown rpc action: %s" % action})
 
 
 func _cmd_touch(params: Dictionary) -> void:
@@ -3091,6 +3656,17 @@ func _cmd_csg(params: Dictionary) -> void:
 				"subtraction": node.operation = CSGShape3D.OPERATION_SUBTRACTION
 		if params.has("name") and not (params["name"] as String).is_empty():
 			node.name = params["name"]
+		if node is CSGBox3D and params.has("size"):
+			var box_size: Variant = _json_to_variant(params["size"], "Vector3")
+			if box_size is Vector3:
+				(node as CSGBox3D).size = box_size
+		if node is CSGSphere3D and params.has("radius"):
+			(node as CSGSphere3D).radius = float(params["radius"])
+		if node is CSGCylinder3D:
+			if params.has("radius"):
+				(node as CSGCylinder3D).radius = float(params["radius"])
+			if params.has("height"):
+				(node as CSGCylinder3D).height = float(params["height"])
 		parent.add_child(node)
 		node.owner = get_tree().edited_scene_root if get_tree().edited_scene_root else get_tree().root
 		_send_response({"success": true, "action": "create", "path": str(node.get_path()), "type": csg_type})
@@ -3410,6 +3986,20 @@ func _cmd_path_3d(params: Dictionary) -> void:
 				var pt: Vector3 = (node as Path3D).curve.get_point_position(i)
 				pts.append({"x": pt.x, "y": pt.y, "z": pt.z})
 			_send_response({"success": true, "action": "get_points", "points": pts})
+		"set_points":
+			var node_path: String = params.get("node_path", "")
+			var node: Node = get_tree().root.get_node_or_null(node_path)
+			if node == null or not node is Path3D:
+				_send_response({"error": "Path3D not found: %s" % node_path})
+				return
+			var curve: Curve3D = (node as Path3D).curve
+			if curve == null:
+				curve = Curve3D.new()
+				(node as Path3D).curve = curve
+			curve.clear_points()
+			for p in params.get("points", []):
+				curve.add_point(Vector3(float(p.get("x", 0)), float(p.get("y", 0)), float(p.get("z", 0))))
+			_send_response({"success": true, "action": "set_points", "point_count": curve.point_count})
 		_:
 			_send_response({"error": "Unknown path_3d action: %s" % action})
 
@@ -3424,19 +4014,21 @@ func _cmd_sky(params: Dictionary) -> void:
 	if action == "create" or env.sky == null:
 		env.sky = Sky.new()
 		env.background_mode = Environment.BG_SKY
-		var sky_mat: ProceduralSkyMaterial = ProceduralSkyMaterial.new()
-		if params.has("top_color"):
-			var c: Dictionary = params["top_color"]
-			sky_mat.sky_top_color = Color(float(c.get("r", 0.4)), float(c.get("g", 0.6)), float(c.get("b", 1.0)))
-		if params.has("bottom_color"):
-			var c: Dictionary = params["bottom_color"]
-			sky_mat.sky_horizon_color = Color(float(c.get("r", 0.7)), float(c.get("g", 0.8)), float(c.get("b", 0.9)))
-		if params.has("ground_color"):
-			var c: Dictionary = params["ground_color"]
-			sky_mat.ground_bottom_color = Color(float(c.get("r", 0.1)), float(c.get("g", 0.1)), float(c.get("b", 0.1)))
-		if params.has("sun_energy"):
-			sky_mat.sun_curve = float(params["sun_energy"])
-		env.sky.sky_material = sky_mat
+	var sky_mat: ProceduralSkyMaterial = env.sky.sky_material as ProceduralSkyMaterial
+	if sky_mat == null:
+		sky_mat = ProceduralSkyMaterial.new()
+	if params.has("top_color"):
+		var c: Dictionary = params["top_color"]
+		sky_mat.sky_top_color = Color(float(c.get("r", 0.4)), float(c.get("g", 0.6)), float(c.get("b", 1.0)))
+	if params.has("bottom_color"):
+		var c: Dictionary = params["bottom_color"]
+		sky_mat.sky_horizon_color = Color(float(c.get("r", 0.7)), float(c.get("g", 0.8)), float(c.get("b", 0.9)))
+	if params.has("ground_color"):
+		var c: Dictionary = params["ground_color"]
+		sky_mat.ground_bottom_color = Color(float(c.get("r", 0.1)), float(c.get("g", 0.1)), float(c.get("b", 0.1)))
+	if params.has("sun_energy"):
+		sky_mat.sun_curve = float(params["sun_energy"])
+	env.sky.sky_material = sky_mat
 	_send_response({"success": true, "action": action, "sky_type": sky_type})
 
 
@@ -3594,6 +4186,34 @@ func _cmd_canvas(params: Dictionary) -> void:
 				cm.name = params["name"]
 			parent.add_child(cm)
 			_send_response({"success": true, "action": "create_modulate", "path": str(cm.get_path())})
+		"configure":
+			var node_path: String = params.get("node_path", "")
+			var node: Node = get_tree().root.get_node_or_null(node_path)
+			if node == null:
+				_send_response({"error": "Node not found: %s" % node_path})
+				return
+			var applied: Array = []
+			if node is CanvasLayer:
+				var cl2: CanvasLayer = node as CanvasLayer
+				if params.has("layer"):
+					cl2.layer = int(params["layer"])
+					applied.append("layer")
+				if params.has("offset"):
+					var o: Dictionary = params["offset"]
+					cl2.offset = Vector2(float(o.get("x", 0)), float(o.get("y", 0)))
+					applied.append("offset")
+				if params.has("visible"):
+					cl2.visible = bool(params["visible"])
+					applied.append("visible")
+			elif node is CanvasModulate:
+				if params.has("color"):
+					var c: Dictionary = params["color"]
+					(node as CanvasModulate).color = Color(float(c.get("r", 1)), float(c.get("g", 1)), float(c.get("b", 1)), float(c.get("a", 1)))
+					applied.append("color")
+			else:
+				_send_response({"error": "Node is not a CanvasLayer or CanvasModulate: %s" % node.get_class()})
+				return
+			_send_response({"success": true, "action": "configure", "applied": applied})
 		_:
 			_send_response({"error": "Unknown canvas action: %s" % action})
 
@@ -3608,6 +4228,9 @@ func _cmd_canvas_draw(params: Dictionary) -> void:
 		if _canvas_draw_node != null and is_instance_valid(_canvas_draw_node):
 			_canvas_draw_node.queue_redraw()
 		_send_response({"success": true, "action": "clear"})
+		return
+	if not action in ["line", "rect", "circle", "polygon", "text"]:
+		_send_response({"error": "Unknown canvas_draw action: %s" % action})
 		return
 	# Ensure draw node
 	if _canvas_draw_node == null or not is_instance_valid(_canvas_draw_node):
@@ -3647,6 +4270,16 @@ func _draw():
 			"circle":
 				var ct = p.get("center", {})
 				draw_circle(Vector2(float(ct.get("x",0)),float(ct.get("y",0))),float(p.get("radius",10)),c)
+			"polygon":
+				var pts = p.get("points", [])
+				var pv = PackedVector2Array()
+				for pt in pts:
+					pv.append(Vector2(float(pt.get("x",0)),float(pt.get("y",0))))
+				if pv.size() >= 3:
+					draw_colored_polygon(pv, c)
+			"text":
+				var pos = p.get("position", p.get("pos", {}))
+				draw_string(ThemeDB.fallback_font, Vector2(float(pos.get("x",0)),float(pos.get("y",0))), str(p.get("text","")), HORIZONTAL_ALIGNMENT_LEFT, -1, int(p.get("font_size",16)), c)
 """
 	s.reload()
 	return s
@@ -3691,6 +4324,18 @@ func _cmd_light_2d(params: Dictionary) -> void:
 				light.name = params["name"]
 			parent.add_child(light)
 			_send_response({"success": true, "action": "create_directional", "path": str(light.get_path())})
+		"create_occluder":
+			var occ: LightOccluder2D = LightOccluder2D.new()
+			var poly: OccluderPolygon2D = OccluderPolygon2D.new()
+			var packed: PackedVector2Array = PackedVector2Array()
+			for p in params.get("points", []):
+				packed.append(Vector2(float(p.get("x", 0)), float(p.get("y", 0))))
+			poly.polygon = packed
+			occ.occluder = poly
+			if params.has("name") and not (params["name"] as String).is_empty():
+				occ.name = params["name"]
+			parent.add_child(occ)
+			_send_response({"success": true, "action": "create_occluder", "path": str(occ.get_path()), "point_count": packed.size()})
 		_:
 			_send_response({"error": "Unknown light_2d action: %s" % action})
 
@@ -3729,6 +4374,41 @@ func _cmd_parallax(params: Dictionary) -> void:
 				layer.name = params["name"]
 			parent.add_child(layer)
 			_send_response({"success": true, "action": "add_layer", "path": str(layer.get_path())})
+		"configure":
+			var node_path: String = params.get("node_path", "")
+			var node: Node = get_tree().root.get_node_or_null(node_path)
+			if node == null:
+				_send_response({"error": "Node not found: %s" % node_path})
+				return
+			var applied: Array = []
+			if node is ParallaxBackground:
+				var pbg: ParallaxBackground = node as ParallaxBackground
+				if params.has("scroll_offset"):
+					var so: Dictionary = params["scroll_offset"]
+					pbg.scroll_offset = Vector2(float(so.get("x", 0)), float(so.get("y", 0)))
+					applied.append("scroll_offset")
+				if params.has("scroll_base_offset"):
+					var sbo: Dictionary = params["scroll_base_offset"]
+					pbg.scroll_base_offset = Vector2(float(sbo.get("x", 0)), float(sbo.get("y", 0)))
+					applied.append("scroll_base_offset")
+			elif node is ParallaxLayer:
+				var pl: ParallaxLayer = node as ParallaxLayer
+				if params.has("motion_scale"):
+					var ms2: Dictionary = params["motion_scale"]
+					pl.motion_scale = Vector2(float(ms2.get("x", 1)), float(ms2.get("y", 1)))
+					applied.append("motion_scale")
+				if params.has("motion_offset"):
+					var mo2: Dictionary = params["motion_offset"]
+					pl.motion_offset = Vector2(float(mo2.get("x", 0)), float(mo2.get("y", 0)))
+					applied.append("motion_offset")
+				if params.has("mirroring"):
+					var mi2: Dictionary = params["mirroring"]
+					pl.motion_mirroring = Vector2(float(mi2.get("x", 0)), float(mi2.get("y", 0)))
+					applied.append("mirroring")
+			else:
+				_send_response({"error": "Node is not a ParallaxBackground or ParallaxLayer: %s" % node.get_class()})
+				return
+			_send_response({"success": true, "action": "configure", "applied": applied})
 		_:
 			_send_response({"error": "Unknown parallax action: %s" % action})
 
@@ -3855,6 +4535,46 @@ func _cmd_physics_2d(params: Dictionary) -> void:
 			for b in bodies:
 				result.append({"name": b.name, "path": str(b.get_path())})
 			_send_response({"success": true, "action": "overlap", "bodies": result})
+		"point_query":
+			var pos_d: Dictionary = params.get("position", params.get("point", {}))
+			var query: PhysicsPointQueryParameters2D = PhysicsPointQueryParameters2D.new()
+			query.position = Vector2(float(pos_d.get("x", 0)), float(pos_d.get("y", 0)))
+			query.collide_with_areas = bool(params.get("collide_with_areas", true))
+			query.collide_with_bodies = bool(params.get("collide_with_bodies", true))
+			if params.has("collision_mask"):
+				query.collision_mask = int(params["collision_mask"])
+			var hits: Array = space.intersect_point(query, int(params.get("max_results", 32)))
+			var out: Array = []
+			for h in hits:
+				out.append({"collider": str(h.get("collider", "")), "rid": str(h.get("rid", ""))})
+			_send_response({"success": true, "action": "point_query", "count": out.size(), "results": out})
+		"shape_query":
+			var shape_type: String = params.get("shape_type", "circle")
+			var shape: Shape2D = null
+			if shape_type == "rectangle":
+				var rect: RectangleShape2D = RectangleShape2D.new()
+				var sz: Dictionary = params.get("size", {"x": 10, "y": 10})
+				rect.size = Vector2(float(sz.get("x", 10)), float(sz.get("y", 10)))
+				shape = rect
+			else:
+				var circ: CircleShape2D = CircleShape2D.new()
+				circ.radius = float(params.get("radius", 10.0))
+				shape = circ
+			var sq: PhysicsShapeQueryParameters2D = PhysicsShapeQueryParameters2D.new()
+			sq.shape = shape
+			var spos_d: Dictionary = params.get("position", {})
+			var xf: Transform2D = Transform2D.IDENTITY
+			xf.origin = Vector2(float(spos_d.get("x", 0)), float(spos_d.get("y", 0)))
+			sq.transform = xf
+			sq.collide_with_areas = bool(params.get("collide_with_areas", true))
+			sq.collide_with_bodies = bool(params.get("collide_with_bodies", true))
+			if params.has("collision_mask"):
+				sq.collision_mask = int(params["collision_mask"])
+			var shits: Array = space.intersect_shape(sq, int(params.get("max_results", 32)))
+			var sout: Array = []
+			for h in shits:
+				sout.append({"collider": str(h.get("collider", "")), "rid": str(h.get("rid", ""))})
+			_send_response({"success": true, "action": "shape_query", "count": sout.size(), "results": sout})
 		_:
 			_send_response({"error": "Unknown physics_2d action: %s" % action})
 
@@ -3977,6 +4697,21 @@ func _cmd_audio_effect(params: Dictionary) -> void:
 			var idx: int = int(params.get("index", 0))
 			AudioServer.remove_bus_effect(bus_idx, idx)
 			_send_response({"success": true, "action": "remove", "index": idx})
+		"configure":
+			var idx: int = int(params.get("index", 0))
+			if idx < 0 or idx >= AudioServer.get_bus_effect_count(bus_idx):
+				_send_response({"error": "Effect index out of range: %d" % idx})
+				return
+			var eff: AudioEffect = AudioServer.get_bus_effect(bus_idx, idx)
+			var applied: Array = []
+			var props: Dictionary = params.get("properties", {})
+			for key in props:
+				eff.set(key, props[key])
+				applied.append(str(key))
+			if params.has("enabled"):
+				AudioServer.set_bus_effect_enabled(bus_idx, idx, bool(params["enabled"]))
+				applied.append("enabled")
+			_send_response({"success": true, "action": "configure", "index": idx, "applied": applied})
 		_:
 			_send_response({"error": "Unknown audio_effect action: %s" % action})
 
@@ -4077,21 +4812,60 @@ func _cmd_ui_control(params: Dictionary) -> void:
 			ctrl.release_focus()
 			_send_response({"success": true, "action": "release_focus"})
 		"configure":
+			var applied: Array = []
 			if params.has("tooltip"):
 				ctrl.tooltip_text = str(params["tooltip"])
+				applied.append("tooltip")
 			if params.has("mouse_filter"):
 				match params["mouse_filter"]:
 					"stop": ctrl.mouse_filter = Control.MOUSE_FILTER_STOP
 					"pass": ctrl.mouse_filter = Control.MOUSE_FILTER_PASS
 					"ignore": ctrl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+				applied.append("mouse_filter")
 			if params.has("min_size"):
 				var s: Dictionary = params["min_size"]
 				ctrl.custom_minimum_size = Vector2(float(s.get("x", 0)), float(s.get("y", 0)))
-			_send_response({"success": true, "action": "configure"})
+				applied.append("min_size")
+			if params.has("anchor_preset"):
+				var preset: int = _resolve_anchor_preset(params["anchor_preset"])
+				if preset < 0:
+					_send_response({"error": "Invalid anchor_preset: %s" % str(params["anchor_preset"])})
+					return
+				ctrl.set_anchors_and_offsets_preset(preset as Control.LayoutPreset)
+				applied.append("anchor_preset")
+			_send_response({"success": true, "action": "configure", "applied": applied})
 		"get_info":
 			_send_response({"success": true, "size": _variant_to_json(ctrl.size), "position": _variant_to_json(ctrl.position), "has_focus": ctrl.has_focus(), "visible": ctrl.visible, "tooltip": ctrl.tooltip_text, "mouse_filter": ctrl.mouse_filter})
 		_:
 			_send_response({"error": "Unknown ui_control action: %s" % action})
+
+
+func _resolve_anchor_preset(value: Variant) -> int:
+	if value is int or value is float:
+		return int(value)
+	if value is String:
+		var names: Dictionary = {
+			"top_left": Control.PRESET_TOP_LEFT,
+			"top_right": Control.PRESET_TOP_RIGHT,
+			"bottom_left": Control.PRESET_BOTTOM_LEFT,
+			"bottom_right": Control.PRESET_BOTTOM_RIGHT,
+			"center_left": Control.PRESET_CENTER_LEFT,
+			"center_top": Control.PRESET_CENTER_TOP,
+			"center_right": Control.PRESET_CENTER_RIGHT,
+			"center_bottom": Control.PRESET_CENTER_BOTTOM,
+			"center": Control.PRESET_CENTER,
+			"left_wide": Control.PRESET_LEFT_WIDE,
+			"top_wide": Control.PRESET_TOP_WIDE,
+			"right_wide": Control.PRESET_RIGHT_WIDE,
+			"bottom_wide": Control.PRESET_BOTTOM_WIDE,
+			"vcenter_wide": Control.PRESET_VCENTER_WIDE,
+			"hcenter_wide": Control.PRESET_HCENTER_WIDE,
+			"full_rect": Control.PRESET_FULL_RECT,
+		}
+		var key: String = (value as String).to_lower()
+		if names.has(key):
+			return names[key]
+	return -1
 
 
 func _cmd_ui_text(params: Dictionary) -> void:
@@ -4116,21 +4890,34 @@ func _cmd_ui_text(params: Dictionary) -> void:
 			if node is LineEdit: (node as LineEdit).text = text
 			elif node is TextEdit: (node as TextEdit).text = text
 			elif node is RichTextLabel: (node as RichTextLabel).text = text
+			else:
+				_send_response({"error": "Node is not a text control (LineEdit/TextEdit/RichTextLabel): %s" % node.get_class()})
+				return
 			_send_response({"success": true, "action": "set"})
 		"append":
 			var text: String = str(params.get("text", ""))
 			if node is TextEdit: (node as TextEdit).text += text
 			elif node is RichTextLabel: (node as RichTextLabel).append_text(text)
+			elif node is LineEdit: (node as LineEdit).text += text
+			else:
+				_send_response({"error": "Node is not a text control (LineEdit/TextEdit/RichTextLabel): %s" % node.get_class()})
+				return
 			_send_response({"success": true, "action": "append"})
 		"clear":
 			if node is LineEdit: (node as LineEdit).text = ""
 			elif node is TextEdit: (node as TextEdit).text = ""
 			elif node is RichTextLabel: (node as RichTextLabel).clear()
+			else:
+				_send_response({"error": "Node is not a text control (LineEdit/TextEdit/RichTextLabel): %s" % node.get_class()})
+				return
 			_send_response({"success": true, "action": "clear"})
 		"bbcode":
 			if node is RichTextLabel:
 				(node as RichTextLabel).bbcode_enabled = true
 				(node as RichTextLabel).text = str(params.get("text", ""))
+			else:
+				_send_response({"error": "Node is not a RichTextLabel: %s" % node.get_class()})
+				return
 			_send_response({"success": true, "action": "bbcode"})
 		_:
 			_send_response({"error": "Unknown ui_text action: %s" % action})
@@ -4405,6 +5192,172 @@ func _cmd_resource(params: Dictionary) -> void:
 			_send_response({"success": true, "action": "exists", "path": res_path, "exists": ResourceLoader.exists(res_path)})
 		_:
 			_send_response({"error": "Unknown resource action: %s" % action})
+
+
+func _cmd_video(params: Dictionary) -> void:
+	var action: String = params.get("action", "play")
+	if action == "create":
+		var parent_path: String = params.get("parent_path", "/root")
+		var parent: Node = get_tree().root.get_node_or_null(parent_path)
+		if parent == null:
+			_send_response({"error": "Parent not found: %s" % parent_path})
+			return
+		var vp: VideoStreamPlayer = VideoStreamPlayer.new()
+		var video_path: String = params.get("video_path", "")
+		if not video_path.is_empty():
+			if not ResourceLoader.exists(video_path):
+				_send_response({"error": "Video resource not found: %s" % video_path})
+				return
+			var stream: Resource = ResourceLoader.load(video_path)
+			if not stream is VideoStream:
+				_send_response({"error": "Resource is not a VideoStream: %s" % video_path})
+				return
+			vp.stream = stream
+		if params.has("volume"):
+			vp.volume = float(params["volume"])
+		if params.has("autoplay"):
+			vp.autoplay = bool(params["autoplay"])
+		if params.has("loop") and "loop" in vp:
+			vp.set("loop", bool(params["loop"]))
+		if params.has("name") and not (params["name"] as String).is_empty():
+			vp.name = params["name"]
+		parent.add_child(vp)
+		if vp.autoplay:
+			vp.play()
+		_send_response({"success": true, "action": "create", "path": str(vp.get_path())})
+		return
+	var node_path: String = params.get("node_path", "")
+	var node: Node = get_tree().root.get_node_or_null(node_path)
+	if node == null or not node is VideoStreamPlayer:
+		_send_response({"error": "VideoStreamPlayer not found: %s" % node_path})
+		return
+	var player: VideoStreamPlayer = node as VideoStreamPlayer
+	match action:
+		"play":
+			player.play()
+			_send_response({"success": true, "action": "play"})
+		"pause":
+			player.paused = true
+			_send_response({"success": true, "action": "pause"})
+		"resume":
+			player.paused = false
+			_send_response({"success": true, "action": "resume"})
+		"stop":
+			player.stop()
+			_send_response({"success": true, "action": "stop"})
+		"seek":
+			player.stream_position = float(params.get("position", 0.0))
+			_send_response({"success": true, "action": "seek", "position": player.stream_position})
+		"get_status":
+			_send_response({"success": true, "action": "get_status", "is_playing": player.is_playing(), "paused": player.paused, "position": player.stream_position, "length": player.get_stream_length()})
+		_:
+			_send_response({"error": "Unknown video action: %s" % action})
+
+
+func _cmd_terrain(params: Dictionary) -> void:
+	var action: String = params.get("action", "create")
+	if action == "create":
+		var parent_path: String = params.get("parent_path", "/root")
+		var parent: Node = get_tree().root.get_node_or_null(parent_path)
+		if parent == null:
+			_send_response({"error": "Parent not found: %s" % parent_path})
+			return
+		var width: int = max(2, int(params.get("width", 16)))
+		var depth: int = max(2, int(params.get("depth", 16)))
+		var max_height: float = float(params.get("max_height", 1.0))
+		var height_data: Array = params.get("height_data", [])
+		var heights: Array = []
+		for i in range(width * depth):
+			var h: float = float(height_data[i]) * max_height if i < height_data.size() else 0.0
+			heights.append(h)
+		var colors: Array = []
+		for i in range(width * depth):
+			colors.append(Color.WHITE)
+		var mi: MeshInstance3D = MeshInstance3D.new()
+		if params.has("name") and not (params["name"] as String).is_empty():
+			mi.name = params["name"]
+		mi.set_meta("terrain_width", width)
+		mi.set_meta("terrain_depth", depth)
+		mi.set_meta("terrain_heights", heights)
+		mi.set_meta("terrain_colors", colors)
+		parent.add_child(mi)
+		_terrain_rebuild(mi)
+		_send_response({"success": true, "action": "create", "path": str(mi.get_path()), "width": width, "depth": depth})
+		return
+	var node_path: String = params.get("node_path", "")
+	var node: Node = get_tree().root.get_node_or_null(node_path)
+	if node == null or not node is MeshInstance3D or not node.has_meta("terrain_width"):
+		_send_response({"error": "Terrain node not found: %s" % node_path})
+		return
+	var mesh_node: MeshInstance3D = node as MeshInstance3D
+	var t_width: int = mesh_node.get_meta("terrain_width")
+	var t_depth: int = mesh_node.get_meta("terrain_depth")
+	var t_heights: Array = mesh_node.get_meta("terrain_heights")
+	var t_colors: Array = mesh_node.get_meta("terrain_colors")
+	match action:
+		"get_height":
+			var gx: int = int(params.get("x", 0))
+			var gz: int = int(params.get("z", 0))
+			if gx < 0 or gx >= t_width or gz < 0 or gz >= t_depth:
+				_send_response({"error": "Coordinate out of bounds"})
+				return
+			_send_response({"success": true, "action": "get_height", "x": gx, "z": gz, "height": t_heights[gz * t_width + gx]})
+		"modify":
+			var cx: float = float(params.get("x", 0))
+			var cz: float = float(params.get("z", 0))
+			var radius: float = float(params.get("radius", 1.0))
+			var delta: float = float(params.get("height_delta", 0.0))
+			for z in range(t_depth):
+				for x in range(t_width):
+					var d: float = Vector2(x - cx, z - cz).length()
+					if d <= radius:
+						var falloff: float = 1.0 - (d / radius) if radius > 0.0 else 1.0
+						t_heights[z * t_width + x] += delta * falloff
+			mesh_node.set_meta("terrain_heights", t_heights)
+			_terrain_rebuild(mesh_node)
+			_send_response({"success": true, "action": "modify"})
+		"paint":
+			var cx: float = float(params.get("x", 0))
+			var cz: float = float(params.get("z", 0))
+			var radius: float = float(params.get("radius", 1.0))
+			var col_d: Dictionary = params.get("color", {"r": 1, "g": 1, "b": 1, "a": 1})
+			var col: Color = Color(float(col_d.get("r", 1)), float(col_d.get("g", 1)), float(col_d.get("b", 1)), float(col_d.get("a", 1)))
+			for z in range(t_depth):
+				for x in range(t_width):
+					if Vector2(x - cx, z - cz).length() <= radius:
+						t_colors[z * t_width + x] = col
+			mesh_node.set_meta("terrain_colors", t_colors)
+			_terrain_rebuild(mesh_node)
+			_send_response({"success": true, "action": "paint"})
+		_:
+			_send_response({"error": "Unknown terrain action: %s" % action})
+
+
+func _terrain_rebuild(mi: MeshInstance3D) -> void:
+	var width: int = mi.get_meta("terrain_width")
+	var depth: int = mi.get_meta("terrain_depth")
+	var heights: Array = mi.get_meta("terrain_heights")
+	var colors: Array = mi.get_meta("terrain_colors")
+	var st: SurfaceTool = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for z in range(depth - 1):
+		for x in range(width - 1):
+			var i00: int = z * width + x
+			var i10: int = z * width + (x + 1)
+			var i01: int = (z + 1) * width + x
+			var i11: int = (z + 1) * width + (x + 1)
+			var v00: Vector3 = Vector3(x, heights[i00], z)
+			var v10: Vector3 = Vector3(x + 1, heights[i10], z)
+			var v01: Vector3 = Vector3(x, heights[i01], z + 1)
+			var v11: Vector3 = Vector3(x + 1, heights[i11], z + 1)
+			for tri in [[i00, v00], [i10, v10], [i01, v01], [i10, v10], [i11, v11], [i01, v01]]:
+				st.set_color(colors[tri[0]])
+				st.add_vertex(tri[1])
+	st.generate_normals()
+	var mat: StandardMaterial3D = StandardMaterial3D.new()
+	mat.vertex_color_use_as_albedo = true
+	st.set_material(mat)
+	mi.mesh = st.commit()
 
 
 func _exit_tree() -> void:

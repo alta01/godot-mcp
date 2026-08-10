@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **149 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **157 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,7 +16,21 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **149 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **157 tools** with the following major additions:
+
+### New (unreleased)
+- **Tool profiles** - `GODOT_MCP_PROFILE`/`GODOT_MCP_TOOLS` trim the advertised/callable tool set (e.g. a 17-tool `dcproto` preset) to cut list_tools token cost for projects that only use a handful of tools.
+- **Structured errors** - game tool failures return machine-readable `{ code, message }` errors (`NOT_RUNNING`, `NOT_CONNECTED`, `TIMEOUT`, `EVAL_COMPILE`, `BAD_ARGS`, `TOOL_DISABLED`) instead of opaque strings.
+- **`game_eval`/`game_screenshot`/`game_key_press` hardening** - safer handling of eval timeouts and key/action dispatch.
+
+### New in 3.1
+- **`validate_script` autoload resolution** - Script validation now compiles the target through a `SceneTree` at `_initialize()` (after project autoloads are registered) instead of `--check-only` at `_init()`. References to autoload singletons no longer produce false `Identifier not found` errors, while real syntax/type errors are still caught. Verified building a full game whose scripts reference several autoloads.
+- **`manage_input_map` event merging** - Adding a second key to an existing input action now merges it into that action's `events` array (with `physical_keycode` de-duplication) instead of writing a duplicate `actionname=` line, which previously left `project.godot` malformed and silently dropped earlier bindings.
+
+### New in 3.0
+- **.NET / C# support** - Scaffold C# projects and generate C# scripts (`create_project` with `dotnet: true`, `create_csharp_script`); the `.csproj` SDK version is matched to your installed Godot.
+- **GDScript diagnostics** - Validate scripts for syntax and type errors without running the game (`validate_script`, and `validate_scripts` for all git-changed or project-wide files).
+- **Correctness and robustness fixes** across the headless scene operations and the runtime interaction server (resource-typed properties now persist, reparenting works, runtime commands are correlated by request id, and the tools survive projects with warnings-as-errors). Requires Godot 4.4 or later; tested and working with the latest Godot **4.7**.
 
 ### Runtime Code Execution
 - **`game_eval`** - Execute arbitrary GDScript code in the running game with return values
@@ -75,10 +89,20 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - **`game_gamepad`** - Gamepad button and axis input events
 
 ### Project Creation & Configuration
-- **`create_project`** - Create a new Godot project from scratch
+- **`create_project`** - Create a new Godot project from scratch (pass `dotnet: true` to scaffold a .NET/C# project)
+- **`create_csharp_script`** - Create a C# script in a Godot .NET project
 - **`manage_autoloads`** - Add, remove, or list autoloads
 - **`manage_input_map`** - Add, remove, or list input actions and key bindings
 - **`manage_export_presets`** - Create or modify export preset configuration
+
+### .NET / C# Support
+- **`create_project`** with `dotnet: true` - Scaffold a Godot .NET project (`.csproj` with `Godot.NET.Sdk` matched to your Godot version, plus the `"C#"` feature flag)
+- **`create_csharp_script`** - Generate an idiomatic C# script (partial class, correct `_Ready`/`_Process` override signatures); the class name is kept in sync with the file name so Godot can attach it
+- **`get_project_info`** reports an `isDotnet` field
+
+### GDScript Diagnostics
+- **`validate_script`** - Check a single GDScript file for syntax and type errors headlessly, returning `{ valid, errors: [{ message, file, line }] }`
+- **`validate_scripts`** - Batch-validate all git-changed `.gd` files (or the whole project), so an agent can verify its edits before running the game
 
 ### Camera, Physics & Audio
 - **`game_get_camera`** / **`game_set_camera`** - Query and control 2D/3D cameras
@@ -163,6 +187,8 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - **`rename_file`** - Rename or move a file within the project
 - **`manage_resource`** - Read or modify .tres/.res resource files
 - **`create_script`** - Create a GDScript file from a template
+- **`validate_script`** - Check a GDScript file for syntax/type errors headlessly (no run needed)
+- **`validate_scripts`** - Batch-check GDScript files: git-changed ones by default, or all
 - **`manage_scene_signals`** - List/add/remove signal connections in .tscn files
 - **`manage_layers`** - List/set named layer definitions in project
 - **`manage_plugins`** - List/enable/disable editor plugins
@@ -194,7 +220,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 149 Tools
+## All 157 Tools
 
 ### Project Management (7 tools)
 | Tool | Description |
@@ -315,10 +341,11 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 | `game_input_state` | Query pressed keys, mouse position, connected pads |
 | `game_input_action` | Manage runtime InputMap actions and strength |
 
-### Project Creation (4 tools)
+### Project Creation (5 tools)
 | Tool | Description |
 |------|-------------|
-| `create_project` | Create a new Godot project from scratch |
+| `create_project` | Create a new Godot project (supports `dotnet: true` for C#) |
+| `create_csharp_script` | Create a C# script in a Godot .NET project |
 | `manage_autoloads` | Add, remove, or list autoloads |
 | `manage_input_map` | Add, remove, or list input actions |
 | `manage_export_presets` | Create or modify export presets |
@@ -415,12 +442,14 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 | `game_audio_bus_layout` | Create/remove/reorder audio buses and routing |
 | `game_audio_spatial` | Configure AudioStreamPlayer3D spatial properties |
 
-### Editor & Project Tools (12 tools)
+### Editor & Project Tools (14 tools)
 | Tool | Description |
 |------|-------------|
 | `rename_file` | Rename or move a file within the project |
 | `manage_resource` | Read or modify .tres/.res resource files |
 | `create_script` | Create a GDScript file from a template |
+| `validate_script` | Check a GDScript file for syntax/type errors (headless) |
+| `validate_scripts` | Batch-check GDScript files (git-changed by default, or all) |
 | `manage_scene_signals` | List/add/remove signal connections in .tscn files |
 | `manage_layers` | List/set named layer definitions in project |
 | `manage_plugins` | List/enable/disable editor plugins |
@@ -451,7 +480,8 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 
 ## Requirements
 
-- [Godot Engine](https://godotengine.org/download) (4.x recommended, 4.4+ for UID features)
+- [Godot Engine](https://godotengine.org/download) 4.4 or later (the headless operations script and UID features require 4.4+); tested and working with the latest Godot **4.7**
+- (Optional) [.NET SDK](https://dotnet.microsoft.com/download) 8.0+ and the Godot .NET (C#) build, only if you use `create_project`'s `dotnet: true` flag or `create_csharp_script`
 - [Node.js](https://nodejs.org/) >= 18.0.0
 - An AI assistant that supports MCP (Claude Code, Cline, Cursor, etc.)
 
@@ -532,6 +562,13 @@ The server listens on `127.0.0.1:9090` and accepts JSON commands over TCP when t
 |----------|-------------|
 | `GODOT_PATH` | Path to the Godot executable (overrides auto-detection) |
 | `DEBUG` | Set to `"true"` for detailed server-side logging |
+| `GODOT_MCP_ALLOWED_DIRS` | Optional. Restrict `run_project` to projects under these roots (`;`, `,`, or `:` separated). When unset, any project path is allowed. |
+| `GODOT_MCP_PROFILE` | Restrict the advertised/callable tool set to a named preset: `full` (default, all 157 tools), `minimal` (7 tools), or `dcproto` (17 tools). Ignored if `GODOT_MCP_TOOLS` is set. |
+| `GODOT_MCP_TOOLS` | Comma-separated explicit tool allowlist, e.g. `run_project,stop_project,game_eval`. Takes precedence over `GODOT_MCP_PROFILE`. |
+
+### Tool profiles
+
+By default the server advertises its full 157-tool catalog to the calling model every session (~26K tokens), even though most projects only ever use a handful of them. Setting `GODOT_MCP_PROFILE` or `GODOT_MCP_TOOLS` trims both the `list_tools` response and tool dispatch to just the tools you actually need — calling a disabled tool returns a `TOOL_DISABLED` structured error instead of running it. Leaving both variables unset preserves today's behavior exactly (all 157 tools, no filtering). See `src/profiles.ts` for the preset definitions.
 
 ## Architecture
 
@@ -547,19 +584,22 @@ The server uses two communication channels:
 |------|-------------|
 | `src/index.ts` | MCP server, tool definitions, and all handlers |
 | `src/utils.ts` | Pure utility functions (parameter mapping, validation, error helpers) |
+| `src/profiles.ts` | Tool profile presets and `GODOT_MCP_TOOLS`/`GODOT_MCP_PROFILE` resolution |
 | `src/scripts/godot_operations.gd` | Headless GDScript operations runner |
 | `src/scripts/mcp_interaction_server.gd` | TCP interaction server autoload |
 | `tests/` | Vitest test suite |
 
 ## Testing
 
-The project uses [Vitest](https://vitest.dev/) with 390 tests across 3 files:
+The project uses [Vitest](https://vitest.dev/) with tests across 5 files:
 
 | File | Tests | What it covers |
 |------|-------|----------------|
 | `tests/utils.test.ts` | 31 | Parameter mappings, normalization, path validation, error responses, version detection |
-| `tests/tool-definitions.test.ts` | 157 | All 149 tools defined, schemas valid, names unique, descriptions < 80 chars |
-| `tests/handlers.test.ts` | 202 | Game command arg transforms, required-param validation, headless op path checks, source structure |
+| `tests/tool-definitions.test.ts` | 165 | All 157 tools defined, schemas valid, names unique, descriptions < 80 chars |
+| `tests/handlers.test.ts` | 225 | Game command arg transforms, required-param validation, headless op path checks, source structure |
+| `tests/dotnet.test.ts` | 20 | .NET feature flag, .csproj generation, C# script template generation, identifier validation |
+| `tests/validate-script.test.ts` | 12 | GDScript diagnostic parsing + git-changed file collection |
 
 ```bash
 npm test          # run once
@@ -595,6 +635,12 @@ npm run test:watch  # watch mode
 
 "Create a new Godot project called 'MyGame' and write a player script"
 
+"Create a new C# (.NET) Godot project and add a CharacterBody2D script"
+
+"Validate player.gd for errors"
+
+"Check all my changed GDScript files for syntax errors before I run the game"
+
 "Hold down the W key for 2 seconds to test walking"
 
 "Cast a ray from the player downward to check for ground"
@@ -611,4 +657,4 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Credits
 
 - **Original project**: [godot-mcp](https://github.com/Coding-Solo/godot-mcp) by [Solomon Elias (Coding-Solo)](https://github.com/Coding-Solo) - provided the foundational MCP server architecture, headless operations system, and TCP interaction framework
-- **Extended by**: [Tugcan Topaloglu](https://github.com/tugcantopaloglu) - extended to 149 tools covering networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, node manipulation, signals, project creation, camera control, physics, and comprehensive type conversion
+- **Extended by**: [Tugcan Topaloglu](https://github.com/tugcantopaloglu) - extended to 157 tools covering networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, node manipulation, signals, project creation, camera control, physics, and comprehensive type conversion

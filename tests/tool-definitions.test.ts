@@ -27,7 +27,7 @@ const ALL_TOOL_NAMES = [
   // Enhanced input tools
   'game_key_hold', 'game_key_release', 'game_scroll', 'game_mouse_drag', 'game_gamepad',
   // Project management tools
-  'create_project', 'manage_autoloads', 'manage_input_map', 'manage_export_presets',
+  'create_project', 'create_csharp_script', 'manage_autoloads', 'manage_input_map', 'manage_export_presets',
   // Advanced runtime tools
   'game_get_camera', 'game_set_camera', 'game_raycast', 'game_get_audio', 'game_spawn_node',
   // Shader, audio, navigation, tilemap, collision, environment tools
@@ -53,7 +53,7 @@ const ALL_TOOL_NAMES = [
   'game_animation_control', 'game_skeleton_ik', 'game_audio_effect',
   'game_audio_bus_layout', 'game_audio_spatial',
   // Batch 4: Editor/Headless + Localization + Resource
-  'rename_file', 'manage_resource', 'create_script', 'manage_scene_signals',
+  'rename_file', 'manage_resource', 'create_script', 'validate_script', 'validate_scripts', 'manage_scene_signals',
   'manage_layers', 'manage_plugins', 'manage_shader', 'manage_theme_resource',
   'set_main_scene', 'manage_scene_structure', 'manage_translations', 'game_locale',
   // Batch 5: UI Controls + Rendering + Resource Runtime
@@ -62,6 +62,12 @@ const ALL_TOOL_NAMES = [
   'game_render_settings', 'game_resource',
   // Batch 6: Visual Shader + Terrain + Video + CI/CD
   'game_visual_shader', 'game_terrain', 'game_video', 'manage_ci_pipeline', 'manage_docker_export',
+  // Phase 3: batched read-only probe
+  'game_probe',
+  // Phase 4: in-engine measurement + poll-until
+  'game_measure', 'game_await',
+  // Phase 5: input observation over the press/release edge
+  'game_press_and_observe',
 ];
 
 let sourceCode: string;
@@ -71,8 +77,8 @@ beforeAll(() => {
 });
 
 describe('Tool definitions', () => {
-  it('defines exactly 154 tools', () => {
-    expect(ALL_TOOL_NAMES).toHaveLength(154);
+  it('defines exactly 161 tools', () => {
+    expect(ALL_TOOL_NAMES).toHaveLength(161);
   });
 
   it('all tool names are unique', () => {

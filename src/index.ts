@@ -8,7 +8,7 @@
  */
 
 import { fileURLToPath } from 'url';
-import { join, dirname, basename, normalize } from 'path';
+import { join, dirname, basename, normalize, resolve, relative, isAbsolute } from 'path';
 import { existsSync, readdirSync, readFileSync, writeFileSync, copyFileSync, unlinkSync, mkdirSync, renameSync } from 'fs';
 import { spawn, execFile } from 'child_process';
 import { promisify } from 'util';
@@ -30,13 +30,38 @@ import {
   convertCamelToSnakeCase,
   validatePath,
   createErrorResponse,
+  createStructuredError,
+  classifyGameError,
   isGodot44OrLater,
+  generateGodotProjectFeatures,
+  generateCsprojContent,
+  generateCsharpScriptSource,
+  toDotnetIdentifier,
+  isValidCsharpIdentifier,
+  parseGodotScriptDiagnostics,
+  collectGdPaths,
   type OperationParams,
 } from './utils.js';
+import { resolveEnabledTools } from './profiles.js';
 
 // Check if debug mode is enabled
 const DEBUG_MODE: boolean = process.env.DEBUG === 'true';
 const GODOT_DEBUG_MODE: boolean = true; // Always use GODOT DEBUG MODE
+
+const ALLOWED_PROJECT_ROOTS: string[] = (process.env.GODOT_MCP_ALLOWED_DIRS || '')
+  .split(process.platform === 'win32' ? /[;,]/ : /[:,]/)
+  .map(p => p.trim())
+  .filter(p => p.length > 0)
+  .map(p => resolve(p));
+
+function isPathWithinAllowedRoots(target: string): boolean {
+  if (ALLOWED_PROJECT_ROOTS.length === 0) return true;
+  const resolvedTarget = resolve(target);
+  return ALLOWED_PROJECT_ROOTS.some(root => {
+    const rel = relative(root, resolvedTarget);
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  });
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -70,8 +95,9 @@ interface GameConnection {
   socket: Socket | null;
   connected: boolean;
   responseBuffer: string;
-  pendingResolve: ((value: any) => void) | null;
+  pendingRequests: Map<number, (value: any) => void>;
   projectPath: string | null;
+  interactionServerInjectedByUs: boolean;
 }
 
 /**
@@ -80,21 +106,33 @@ interface GameConnection {
 class GodotServer {
   private server: Server;
   private activeProcess: GodotProcess | null = null;
+  // Snapshot of the last process's output/errors, taken right before
+  // activeProcess is nulled on exit, so get_debug_output can still explain
+  // *why* the process is gone (e.g. a script error under -d) instead of
+  // just reporting NOT_RUNNING with no diagnostic trail.
+  private lastExit: { output: string[]; errors: string[]; code: number | null } | null = null;
   private godotPath: string | null = null;
   private operationsScriptPath: string;
   private interactionScriptPath: string;
+  private validateScriptPath: string;
   private validatedPaths: Map<string, boolean> = new Map();
   private strictPathValidation: boolean = false;
   private gameConnection: GameConnection = {
     socket: null,
     connected: false,
     responseBuffer: '',
-    pendingResolve: null,
+    pendingRequests: new Map(),
     projectPath: null,
+    interactionServerInjectedByUs: false,
   };
+  private nextRequestId: number = 1;
   private lastErrorIndex: number = 0;
   private lastLogIndex: number = 0;
-  private readonly INTERACTION_PORT = 9090;
+  // Mirrors the bridge's own GODOT_MCP_PORT fallback so two servers on the
+  // same machine (e.g. an editor-run instance and an MCP-driven one) can
+  // each run their own project on a distinct port instead of colliding on
+  // 9090.
+  private readonly INTERACTION_PORT = parseInt(process.env.GODOT_MCP_PORT || '9090', 10) || 9090;
   private readonly AUTOLOAD_NAME = 'McpInteractionServer';
 
   constructor(config?: GodotServerConfig) {
@@ -130,6 +168,7 @@ class GodotServer {
     // Set the path to the operations script
     this.operationsScriptPath = join(__dirname, 'scripts', 'godot_operations.gd');
     this.interactionScriptPath = join(__dirname, 'scripts', 'mcp_interaction_server.gd');
+    this.validateScriptPath = join(__dirname, 'scripts', 'validate_script.gd');
     if (debugMode) console.error(`[DEBUG] Operations script path: ${this.operationsScriptPath}`);
 
     // Initialize the MCP server
@@ -207,7 +246,7 @@ class GodotServer {
 
       // Try to execute Godot with --version flag
       // Using execFileAsync with argument array to prevent command injection
-      await execFileAsync(path, ['--version']);
+      await execFileAsync(path, ['--version'], { timeout: 15000 });
 
       this.logDebug(`Valid Godot path: ${path}`);
       this.validatedPaths.set(path, true);
@@ -340,18 +379,24 @@ class GodotServer {
     const projectFile = join(projectPath, 'project.godot');
     const destScript = join(projectPath, 'mcp_interaction_server.gd');
 
-    // Copy the interaction script into the project
+    const existingContent = readFileSync(projectFile, 'utf8');
+    if (existingContent.includes(this.AUTOLOAD_NAME)) {
+      this.gameConnection.interactionServerInjectedByUs = false;
+      if (!existsSync(destScript)) {
+        copyFileSync(this.interactionScriptPath, destScript);
+        this.logDebug(`Autoload present but script missing; restored ${destScript}`);
+      } else {
+        this.logDebug('Interaction server autoload and script already present; leaving project untouched');
+      }
+      return;
+    }
+
+    this.gameConnection.interactionServerInjectedByUs = true;
+
     copyFileSync(this.interactionScriptPath, destScript);
     this.logDebug(`Copied interaction server script to ${destScript}`);
 
-    // Add autoload entry to project.godot
-    let content = readFileSync(projectFile, 'utf8');
-
-    // Check if already injected
-    if (content.includes(this.AUTOLOAD_NAME)) {
-      this.logDebug('Interaction server autoload already present');
-      return;
-    }
+    let content = existingContent;
 
     const autoloadLine = `${this.AUTOLOAD_NAME}="*res://mcp_interaction_server.gd"`;
 
@@ -371,6 +416,12 @@ class GodotServer {
    * Remove the interaction server script and autoload from the project
    */
   private removeInteractionServer(projectPath: string): void {
+    if (!this.gameConnection.interactionServerInjectedByUs) {
+      this.logDebug('Interaction server was user-managed; skipping cleanup');
+      return;
+    }
+    this.gameConnection.interactionServerInjectedByUs = false;
+
     const projectFile = join(projectPath, 'project.godot');
     const destScript = join(projectPath, 'mcp_interaction_server.gd');
 
@@ -422,6 +473,7 @@ class GodotServer {
             this.gameConnection.socket = socket;
             this.gameConnection.connected = true;
             this.gameConnection.responseBuffer = '';
+            this.gameConnection.pendingRequests.clear();
             this.logDebug(`Connected to game interaction server (attempt ${attempt})`);
             console.error(`[SERVER] Connected to game interaction server on port ${this.INTERACTION_PORT}`);
 
@@ -432,12 +484,10 @@ class GodotServer {
                 const newlinePos = this.gameConnection.responseBuffer.indexOf('\n');
                 const line = this.gameConnection.responseBuffer.substring(0, newlinePos).trim();
                 this.gameConnection.responseBuffer = this.gameConnection.responseBuffer.substring(newlinePos + 1);
-                if (line.length > 0 && this.gameConnection.pendingResolve) {
+                if (line.length > 0) {
                   try {
                     const parsed = JSON.parse(line);
-                    const resolver = this.gameConnection.pendingResolve;
-                    this.gameConnection.pendingResolve = null;
-                    resolver(parsed);
+                    this.resolveGameResponse(parsed);
                   } catch (e) {
                     this.logDebug(`Failed to parse game response: ${line}`);
                   }
@@ -449,10 +499,7 @@ class GodotServer {
               this.logDebug('Game interaction connection closed');
               this.gameConnection.connected = false;
               this.gameConnection.socket = null;
-              if (this.gameConnection.pendingResolve) {
-                this.gameConnection.pendingResolve({ error: 'Connection closed' });
-                this.gameConnection.pendingResolve = null;
-              }
+              this.rejectAllPending({ error: 'Connection closed' });
             });
 
             socket.on('error', (err: Error) => {
@@ -467,7 +514,10 @@ class GodotServer {
           });
         });
 
-        // Successfully connected
+        // Successfully connected. Verify we're actually talking to the
+        // process we just launched (not a stale/foreign instance already
+        // bound to the port) without blocking the caller on it.
+        this.verifyBridgeHandshake().catch(err => this.logDebug(`Bridge handshake failed: ${err?.message || err}`));
         return;
       } catch (err) {
         this.logDebug(`Connection attempt ${attempt}/${maxAttempts} failed, retrying in ${retryDelay}ms...`);
@@ -476,6 +526,27 @@ class GodotServer {
     }
 
     console.error(`[SERVER] Failed to connect to game interaction server after ${maxAttempts} attempts`);
+  }
+
+  /**
+   * Send the bridge a 'hello' and compare its reported pid against the
+   * process we launched. A mismatch means port 9090 is already held by a
+   * different (stale, or manually-run) Godot instance and commands are
+   * silently going to the wrong game.
+   */
+  private async verifyBridgeHandshake(): Promise<void> {
+    const response = await this.sendGameCommand('hello', {}, 5000);
+    const expectedPid = this.activeProcess?.process?.pid;
+    this.logDebug(
+      `Bridge handshake: version=${response?.bridge_version} pid=${response?.pid} project=${response?.project_name}`
+    );
+    if (response?.pid && expectedPid && response.pid !== expectedPid) {
+      console.error(
+        `[SERVER] WARNING: interaction server on port ${this.INTERACTION_PORT} reports pid ${response.pid}, ` +
+          `but the process this server launched has pid ${expectedPid}. Another Godot instance is likely ` +
+          `already listening on that port - game_* commands may be going to the wrong game.`
+      );
+    }
   }
 
   /**
@@ -488,32 +559,62 @@ class GodotServer {
     }
     this.gameConnection.connected = false;
     this.gameConnection.responseBuffer = '';
-    if (this.gameConnection.pendingResolve) {
-      this.gameConnection.pendingResolve({ error: 'Disconnected' });
-      this.gameConnection.pendingResolve = null;
+    this.rejectAllPending({ error: 'Disconnected' });
+  }
+
+  private rejectAllPending(response: any): void {
+    for (const resolver of this.gameConnection.pendingRequests.values()) {
+      resolver(response);
     }
+    this.gameConnection.pendingRequests.clear();
+  }
+
+  private resolveGameResponse(parsed: any): void {
+    const pending = this.gameConnection.pendingRequests;
+    if (pending.size === 0) return;
+    let id: number | undefined;
+    if (parsed && typeof parsed.id === 'number') {
+      if (!pending.has(parsed.id)) return;
+      id = parsed.id;
+    } else {
+      id = pending.keys().next().value;
+    }
+    if (id === undefined) return;
+    const resolver = pending.get(id)!;
+    pending.delete(id);
+    resolver(parsed);
   }
 
   /**
-   * Send a command to the running game and wait for a response
+   * Send a command to the running game and wait for a response.
+   *
+   * NOTE: a runtime error triggered by the evaluated/dispatched command can
+   * drop the Godot debugger (the engine always runs with `-d`) into a
+   * blocking `debug>` REPL that reads from the child process's stdin. That
+   * REPL doesn't touch this TCP socket directly, but it freezes the game's
+   * main thread while it waits at the prompt, so any in-flight or future
+   * command sent here will simply time out. See gameCommand() below for how
+   * an 'eval' timeout specifically surfaces this and marks the connection
+   * unhealthy so callers get a clear recovery path instead of repeated hangs.
    */
   private async sendGameCommand(command: string, params: Record<string, any> = {}, timeoutMs: number = 10000): Promise<any> {
     if (!this.gameConnection.connected || !this.gameConnection.socket) {
       throw new Error('Not connected to game interaction server. Is the game running?');
     }
 
-    const payload = JSON.stringify({ command, params }) + '\n';
+    const id = this.nextRequestId++;
+    const payload = JSON.stringify({ command, params, id }) + '\n';
 
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
-        this.gameConnection.pendingResolve = null;
+        this.gameConnection.pendingRequests.delete(id);
         reject(new Error(`Game command '${command}' timed out after ${timeoutMs / 1000}s`));
       }, timeoutMs);
 
-      this.gameConnection.pendingResolve = (response: any) => {
+      this.gameConnection.pendingRequests.set(id, (response: any) => {
         clearTimeout(timeout);
         resolve(response);
-      };
+      });
 
       this.gameConnection.socket!.write(payload);
     });
@@ -543,15 +644,36 @@ class GodotServer {
     argsFn: (a: any) => Record<string, any>,
     timeoutMs?: number
   ): Promise<any> {
-    if (!this.activeProcess) return createErrorResponse('No active Godot process. Use run_project first.');
-    if (!this.gameConnection.connected) return createErrorResponse('Not connected to game interaction server.');
+    if (!this.activeProcess) return createStructuredError('NOT_RUNNING', 'No active Godot process. Use run_project first.');
+    if (!this.gameConnection.connected) return createStructuredError('NOT_CONNECTED', 'Not connected to game interaction server.');
     args = normalizeParameters(args || {});
     try {
       const response = await this.sendGameCommand(name, argsFn(args), timeoutMs);
-      if (response.error) return createErrorResponse(`${name} failed: ${response.error}`);
-      return { content: [{ type: 'text', text: JSON.stringify(response, null, 2) }] };
+      if (response.error) return createStructuredError(classifyGameError(response.error), `${name} failed: ${response.error}`);
+      return { content: [{ type: 'text', text: JSON.stringify(response) }] };
     } catch (error: any) {
-      return createErrorResponse(`${name} failed: ${error?.message || 'Unknown error'}`);
+      const message = error?.message || 'Unknown error';
+      const timedOut = /timed out/i.test(message);
+      if (timedOut) {
+        // A timeout on ANY game command (not just eval) can mean the engine
+        // dropped into a blocking stdin debug> REPL after a script error
+        // (run_project's -d flag; see the comment there). Since stdin is
+        // 'ignore', that REPL then kills the whole process on its next
+        // read, so mark the connection unhealthy now instead of letting
+        // every later call silently time out again.
+        const tail = (this.activeProcess?.output || []).slice(-20).join('\n');
+        const wedged = /debug>/i.test(tail);
+        this.gameConnection.connected = false;
+        return createStructuredError(
+          'TIMEOUT',
+          wedged
+            ? `${name} timed out (${message}). The Godot engine is stuck in a debugger break ` +
+                `("debug>" prompt) after a script error. Recover with stop_project, then run_project.`
+            : `${name} timed out (${message}). Recover with stop_project, then run_project if the ` +
+                `connection does not come back on its own.`
+        );
+      }
+      return createErrorResponse(`${name} failed: ${message}`);
     }
   }
 
@@ -574,7 +696,9 @@ class GodotServer {
       if (stderr && stderr.includes('Failed to')) return createErrorResponse(`${operation} failed: ${stderr}`);
       return { content: [{ type: 'text', text: `${operation} succeeded.\n\nOutput: ${stdout}` }] };
     } catch (error: any) {
-      return createErrorResponse(`${operation} failed: ${error?.message || 'Unknown error'}`);
+      const message = error?.message || 'Unknown error';
+      if (/timed out/i.test(message)) return createStructuredError('TIMEOUT', `${operation} failed: ${message}`);
+      return createErrorResponse(`${operation} failed: ${message}`);
     }
   }
 
@@ -629,10 +753,19 @@ class GodotServer {
 
       this.logDebug(`Executing: ${this.godotPath} ${args.join(' ')}`);
 
-      const { stdout, stderr } = await execFileAsync(this.godotPath!, args);
+      const { stdout, stderr } = await execFileAsync(this.godotPath!, args, {
+        timeout: 60000,
+        killSignal: 'SIGKILL',
+      });
 
       return { stdout: stdout ?? '', stderr: stderr ?? '' };
     } catch (error: unknown) {
+      // A timeout kill still lands here with stdout/stderr attached (same
+      // shape as a normal exec failure), so check `killed` first or a slow
+      // headless op would silently be reported as if it had exited cleanly.
+      if (error instanceof Error && (error as any).killed) {
+        throw new Error(`Operation '${operation}' timed out after 60s and was killed`);
+      }
       // If execFileAsync throws, it still contains stdout/stderr
       if (error instanceof Error && 'stdout' in error && 'stderr' in error) {
         const execError = error as Error & { stdout: string; stderr: string };
@@ -768,9 +901,24 @@ class GodotServer {
    * Set up the tool handlers for the MCP server
    */
   private setupToolHandlers() {
-    // Define available tools
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: [
+    // Full catalog of tool definitions, built once and shared (via closure)
+    // by both the ListTools and CallTool handlers below so the tool-profile
+    // filter (GODOT_MCP_TOOLS / GODOT_MCP_PROFILE) is applied consistently.
+    // Reusable RGBA color sub-schema for environment/lighting tool params
+    // that previously accepted a bare `{ type: 'object' }` with the shape
+    // only documented in prose.
+    const colorSchema = (description: string) => ({
+      type: 'object',
+      description,
+      properties: {
+        r: { type: 'number', description: 'Red channel (0-1)' },
+        g: { type: 'number', description: 'Green channel (0-1)' },
+        b: { type: 'number', description: 'Blue channel (0-1)' },
+        a: { type: 'number', description: 'Alpha channel (0-1)' },
+      },
+    });
+
+    const allTools: any[] = [
         {
           name: 'launch_editor',
           description: 'Launch Godot editor for a specific project',
@@ -799,6 +947,15 @@ class GodotServer {
                 type: 'string',
                 description: 'Optional: Specific scene to run',
               },
+              debug: {
+                type: 'boolean',
+                description: 'Run with -d (debug flag). Default: false. A script error can then kill Godot',
+              },
+              userArgs: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional: args appended after "--", readable via OS.get_cmdline_user_args()',
+              },
             },
             required: ['projectPath'],
           },
@@ -808,7 +965,16 @@ class GodotServer {
           description: 'Get the current debug output and errors',
           inputSchema: {
             type: 'object',
-            properties: {},
+            properties: {
+              since: {
+                type: 'number',
+                description: 'Optional: only return output/errors lines from this index onward',
+              },
+              tailChars: {
+                type: 'number',
+                description: 'Optional: cap combined text to the last N chars. Default: 4000. 0 = unlimited',
+              },
+            },
             required: [],
           },
         },
@@ -1029,10 +1195,19 @@ class GodotServer {
         },
         {
           name: 'game_screenshot',
-          description: 'Screenshot the running game (returns base64 PNG)',
+          description: 'Screenshot the running game (base64 PNG, or write to disk via path)',
           inputSchema: {
             type: 'object',
-            properties: {},
+            properties: {
+              maxDimension: {
+                type: 'integer',
+                description: 'Downscale so the longest side <= this many px; 0/omitted = full size',
+              },
+              path: {
+                type: 'string',
+                description: 'Optional: write PNG to this path (res:// or absolute) instead of base64',
+              },
+            },
             required: [],
           },
         },
@@ -1081,6 +1256,36 @@ class GodotServer {
           },
         },
         {
+          name: 'game_press_and_observe',
+          description: 'Dispatch a real key/action press and sample an expr every frame across it',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              key: {
+                type: 'string',
+                description: 'Key name, e.g. "W". Provide exactly one of key/action',
+              },
+              action: {
+                type: 'string',
+                description: 'Godot input action name, e.g. "ui_accept"',
+              },
+              holdFrames: {
+                type: 'number',
+                description: 'Frames to hold before releasing. Default: 1',
+              },
+              observeFrames: {
+                type: 'number',
+                description: 'Total frames to sample, spanning press+release. Default: 10',
+              },
+              observe: {
+                type: 'string',
+                description: 'GDScript expr sampled each frame, e.g. Input.is_action_just_pressed("x")',
+              },
+            },
+            required: [],
+          },
+        },
+        {
           name: 'game_mouse_move',
           description: 'Move the mouse in the running Godot game',
           inputSchema: {
@@ -1120,8 +1325,43 @@ class GodotServer {
           description: 'Get scene tree structure of the running game',
           inputSchema: {
             type: 'object',
-            properties: {},
+            properties: {
+              root: {
+                type: 'string',
+                description: 'Optional: node path to start from. Default: "/root" (whole tree)',
+              },
+              maxDepth: {
+                type: 'number',
+                description: 'Optional: max depth to descend. Default: 5',
+              },
+              maxNodes: {
+                type: 'number',
+                description: 'Optional: max total nodes before truncating. Default: 500',
+              },
+            },
             required: [],
+          },
+        },
+        {
+          name: 'game_probe',
+          description: 'Call a batched read-only snapshot method on the project probe script',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              method: {
+                type: 'string',
+                description: 'Probe method name, e.g. "run", "world_state", "preflight"',
+              },
+              args: {
+                type: 'object',
+                description: 'Optional: arguments dictionary passed through to the probe method',
+              },
+              script: {
+                type: 'string',
+                description: 'Optional: probe script path. Default: "res://scripts/qa_probe.gd"',
+              },
+            },
+            required: ['method'],
           },
         },
 {
@@ -1213,6 +1453,11 @@ class GodotServer {
                 type: 'string',
                 description: 'Path to the node (e.g., "/root/Player")',
               },
+              include: {
+                type: 'array',
+                items: { type: 'string', enum: ['properties', 'signals', 'methods', 'children'] },
+                description: 'Optional: which sections to include. Default: ["children"]',
+              },
             },
             required: ['nodePath'],
           },
@@ -1296,8 +1541,67 @@ class GodotServer {
                 type: 'number',
                 description: 'Number of frames to wait. Default: 1',
               },
+              frameType: {
+                type: 'string',
+                enum: ['render', 'physics'],
+                description: 'Frame to wait on: "physics" (fixed 60Hz ticks) or "render". Default: render',
+              },
             },
             required: [],
+          },
+        },
+        {
+          name: 'game_measure',
+          description: 'Sample before/after metrics over N physics frames in one round trip',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              physicsFrames: {
+                type: 'number',
+                description: 'Physics frames to wait between samples. Default: 30',
+              },
+              exprBefore: {
+                type: 'string',
+                description: 'Optional: GDScript expression/code evaluated before the wait',
+              },
+              exprAfter: {
+                type: 'string',
+                description: 'Optional: GDScript expression/code evaluated after the wait',
+              },
+              timeScale: {
+                type: 'number',
+                description: 'Optional: Engine.time_scale during the window, restored after',
+              },
+              metrics: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional: Performance monitors to sample. Default: fps/frame_time/etc',
+              },
+            },
+            required: [],
+          },
+        },
+        {
+          name: 'game_await',
+          description: 'Poll a boolean condition every frame until true or timeout, in-engine',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              condition: {
+                type: 'string',
+                description: 'GDScript expression polled each frame, e.g. "Engine.time_scale == 1.0"',
+              },
+              timeoutMs: {
+                type: 'number',
+                description: 'Max time to poll, capped at 30000. Default: 10000',
+              },
+              poll: {
+                type: 'string',
+                enum: ['frame', 'physics'],
+                description: 'Poll on render or physics frames. Default: frame',
+              },
+            },
+            required: ['condition'],
           },
         },
 {
@@ -1693,10 +1997,10 @@ class GodotServer {
           inputSchema: {
             type: 'object',
             properties: {
-              type: { type: 'string', description: '"button" or "axis"' },
+              type: { type: 'string', enum: ['button', 'axis'], description: 'Input type' },
               index: { type: 'number', description: 'Button or axis index' },
               value: { type: 'number', description: 'Value: 0/1 for buttons, -1.0 to 1.0 for axes' },
-              device: { type: 'number', description: 'Gamepad device index. Default: 0' },
+              device: { type: 'number', description: 'Gamepad device index', default: 0 },
             },
             required: ['type', 'index', 'value'],
           },
@@ -1710,8 +2014,26 @@ class GodotServer {
             properties: {
               projectPath: { type: 'string', description: 'Directory where the project will be created' },
               projectName: { type: 'string', description: 'Name of the project' },
+              dotnet: { type: 'boolean', description: 'Scaffold a .NET (C#) project (.csproj + "C#" feature). Default: false' },
             },
             required: ['projectPath', 'projectName'],
+          },
+        },
+        {
+          name: 'create_csharp_script',
+          description: 'Create a C# script file in a Godot .NET project',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot .NET project path (must contain a .csproj)' },
+              scriptPath: { type: 'string', description: 'Script file path relative to project (e.g. "scripts/Player.cs")' },
+              className: { type: 'string', description: 'C# class name. Default: derived from the file name' },
+              baseClass: { type: 'string', description: 'Godot base class to extend. Default: Node' },
+              namespaceName: { type: 'string', description: 'Optional C# namespace' },
+              methods: { type: 'array', items: { type: 'string' }, description: 'Method stubs (e.g. _Ready, _Process) to include' },
+              source: { type: 'string', description: 'Full source code (overrides template)' },
+            },
+            required: ['projectPath', 'scriptPath'],
           },
         },
         {
@@ -1721,7 +2043,7 @@ class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              action: { type: 'string', description: '"list", "add", or "remove"' },
+              action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'Action to perform' },
               name: { type: 'string', description: 'Autoload name (required for add/remove)' },
               path: { type: 'string', description: 'Script/scene path (required for add, e.g. "res://globals.gd")' },
             },
@@ -1735,10 +2057,10 @@ class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              action: { type: 'string', description: '"list", "add", or "remove"' },
+              action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'Action to perform' },
               actionName: { type: 'string', description: 'Input action name (required for add/remove)' },
               key: { type: 'string', description: 'Key to bind (for add, e.g. "W", "Space")' },
-              deadzone: { type: 'number', description: 'Deadzone for the action. Default: 0.5' },
+              deadzone: { type: 'number', description: 'Deadzone for the action', default: 0.5 },
             },
             required: ['projectPath', 'action'],
           },
@@ -1750,10 +2072,10 @@ class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              action: { type: 'string', description: '"list", "add", or "remove"' },
+              action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'Action to perform' },
               name: { type: 'string', description: 'Preset name (required for add/remove)' },
               platform: { type: 'string', description: 'Platform (for add, e.g. "Windows Desktop", "Linux", "Web")' },
-              runnable: { type: 'boolean', description: 'Whether this preset is runnable. Default: false' },
+              runnable: { type: 'boolean', description: 'Whether this preset is runnable', default: false },
             },
             required: ['projectPath', 'action'],
           },
@@ -1915,18 +2237,26 @@ class GodotServer {
           inputSchema: {
             type: 'object',
             properties: {
-              action: { type: 'string', description: 'Action: get or set. Default: set' },
-              backgroundMode: { type: 'number', description: '0=clear, 1=custom_color, 2=sky, 3=canvas' },
-              backgroundColor: { type: 'object', description: 'Background color {r,g,b,a}' },
-              ambientLightColor: { type: 'object', description: 'Ambient light color {r,g,b,a}' },
+              action: { type: 'string', enum: ['get', 'set'], description: 'Action to perform', default: 'set' },
+              backgroundMode: {
+                type: 'number',
+                enum: [0, 1, 2, 3],
+                description: 'Background: 0=clear, 1=custom_color, 2=sky, 3=canvas',
+              },
+              backgroundColor: colorSchema('Background color'),
+              ambientLightColor: colorSchema('Ambient light color'),
               ambientLightEnergy: { type: 'number', description: 'Ambient light energy' },
               fogEnabled: { type: 'boolean', description: 'Enable fog' },
               fogDensity: { type: 'number', description: 'Fog density' },
-              fogLightColor: { type: 'object', description: 'Fog light color {r,g,b,a}' },
+              fogLightColor: colorSchema('Fog light color'),
               glowEnabled: { type: 'boolean', description: 'Enable glow' },
               glowIntensity: { type: 'number', description: 'Glow intensity' },
               glowBloom: { type: 'number', description: 'Glow bloom' },
-              tonemapMode: { type: 'number', description: '0=linear, 1=reinhardt, 2=filmic, 3=aces' },
+              tonemapMode: {
+                type: 'number',
+                enum: [0, 1, 2, 3],
+                description: 'Tonemap: 0=linear, 1=reinhardt, 2=filmic, 3=aces',
+              },
               ssaoEnabled: { type: 'boolean', description: 'Enable SSAO' },
               ssaoRadius: { type: 'number', description: 'SSAO radius' },
               ssaoIntensity: { type: 'number', description: 'SSAO intensity' },
@@ -2572,6 +2902,8 @@ class GodotServer {
               action: { type: 'string', description: 'Action: create_layer, create_modulate, configure' },
               nodePath: { type: 'string', description: 'Node path (for configure)' },
               layer: { type: 'number', description: 'Canvas layer number' },
+              offset: { type: 'object', description: 'CanvasLayer offset {x,y} (for configure)' },
+              visible: { type: 'boolean', description: 'CanvasLayer visibility (for configure)' },
               color: { type: 'object', description: 'Modulate color {r,g,b,a}' },
               name: { type: 'string', description: 'Node name' },
             },
@@ -2592,7 +2924,9 @@ class GodotServer {
               radius: { type: 'number', description: 'Circle radius' },
               rect: { type: 'object', description: 'Rectangle {x,y,w,h}' },
               points: { type: 'array', description: 'Polygon points [{x,y},...]' },
+              position: { type: 'object', description: 'Text position {x,y} (baseline, for text)' },
               text: { type: 'string', description: 'Text to draw' },
+              fontSize: { type: 'number', description: 'Text font size. Default: 16' },
               color: { type: 'object', description: 'Draw color {r,g,b,a}' },
               width: { type: 'number', description: 'Line width. Default: 2' },
               filled: { type: 'boolean', description: 'Fill shape. Default: true' },
@@ -2612,6 +2946,7 @@ class GodotServer {
               color: { type: 'object', description: 'Light color {r,g,b,a}' },
               energy: { type: 'number', description: 'Light energy' },
               range: { type: 'number', description: 'Light texture range' },
+              points: { type: 'array', description: 'Occluder polygon points [{x,y},...] (for create_occluder)' },
               name: { type: 'string', description: 'Node name' },
             },
             required: ['action'],
@@ -2626,9 +2961,11 @@ class GodotServer {
               parentPath: { type: 'string', description: 'Parent node path' },
               action: { type: 'string', description: 'Action: create_background, add_layer, configure' },
               nodePath: { type: 'string', description: 'Node path (for configure)' },
-              motionScale: { type: 'object', description: 'Motion scale {x,y}' },
-              motionOffset: { type: 'object', description: 'Motion offset {x,y}' },
-              mirroring: { type: 'object', description: 'Mirroring {x,y}' },
+              motionScale: { type: 'object', description: 'Motion scale {x,y} (ParallaxLayer)' },
+              motionOffset: { type: 'object', description: 'Motion offset {x,y} (ParallaxLayer)' },
+              mirroring: { type: 'object', description: 'Mirroring {x,y} (ParallaxLayer)' },
+              scrollOffset: { type: 'object', description: 'Scroll offset {x,y} (ParallaxBackground configure)' },
+              scrollBaseOffset: { type: 'object', description: 'Scroll base offset {x,y} (ParallaxBackground configure)' },
               name: { type: 'string', description: 'Node name' },
             },
             required: ['action'],
@@ -2676,6 +3013,11 @@ class GodotServer {
               nodePath: { type: 'string', description: 'Area2D/node path (for overlap)' },
               from: { type: 'object', description: 'Origin point {x,y}' },
               to: { type: 'object', description: 'End point {x,y} (for ray)' },
+              position: { type: 'object', description: 'Query position {x,y} (point_query/shape_query)' },
+              radius: { type: 'number', description: 'Circle radius (shape_query circle)' },
+              size: { type: 'object', description: 'Rectangle size {x,y} (shape_query rectangle)' },
+              shapeType: { type: 'string', description: 'Shape: circle or rectangle (shape_query)' },
+              maxResults: { type: 'number', description: 'Max results. Default: 32' },
               collisionMask: { type: 'number', description: 'Collision mask bitmask' },
             },
             required: ['action'],
@@ -2734,21 +3076,21 @@ class GodotServer {
               action: { type: 'string', description: 'Action: add, remove, configure, list' },
               effectType: { type: 'string', description: 'Effect: reverb, delay, chorus, eq, compressor, limiter' },
               index: { type: 'number', description: 'Effect index' },
-              properties: { type: 'object', description: 'Effect properties to set' },
+              properties: { type: 'object', description: 'Effect properties to set (for configure)' },
+              enabled: { type: 'boolean', description: 'Enable/disable the effect (for configure)' },
             },
             required: ['action'],
           },
         },
         {
           name: 'game_audio_bus_layout',
-          description: 'Create/remove/reorder audio buses and routing',
+          description: 'Create/remove audio buses and routing',
           inputSchema: {
             type: 'object',
             properties: {
-              action: { type: 'string', description: 'Action: add, remove, move, set_send, list' },
+              action: { type: 'string', description: 'Action: add, remove, set_send, list' },
               busName: { type: 'string', description: 'Bus name' },
               sendTo: { type: 'string', description: 'Send target bus name' },
-              index: { type: 'number', description: 'Target index (for move)' },
             },
             required: ['action'],
           },
@@ -2795,6 +3137,31 @@ class GodotServer {
               properties: { type: 'object', description: 'Properties to modify' },
             },
             required: ['projectPath', 'resourcePath', 'action'],
+          },
+        },
+        {
+          name: 'validate_script',
+          description: 'Check a GDScript file for syntax/type errors (headless, no run)',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              scriptPath: { type: 'string', description: 'GDScript file path relative to project (e.g. "scripts/player.gd")' },
+            },
+            required: ['projectPath', 'scriptPath'],
+          },
+        },
+        {
+          name: 'validate_scripts',
+          description: 'Batch-check GDScript files (git-changed by default, or all)',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              scope: { type: 'string', enum: ['changed', 'all'], description: '"changed" = git-changed .gd (default); "all" = every .gd in project' },
+              scriptPaths: { type: 'array', items: { type: 'string' }, description: 'Optional explicit list of .gd paths to check (overrides scope)' },
+            },
+            required: ['projectPath'],
           },
         },
         {
@@ -3188,19 +3555,37 @@ class GodotServer {
             required: ['projectPath', 'action'],
           },
         },
-      ],
+      ];
+
+    // Resolve the tool-profile filter once at startup. null means "no
+    // filter" (all tools enabled) — the default, backward-compatible
+    // behavior when GODOT_MCP_TOOLS/GODOT_MCP_PROFILE are unset.
+    const allToolNames = allTools.map((tool) => tool.name);
+    const enabledTools = resolveEnabledTools(allToolNames);
+    if (enabledTools) {
+      this.logDebug(`Tool profile active: ${enabledTools.length}/${allToolNames.length} tools enabled`);
+    }
+
+    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: enabledTools ? allTools.filter((tool) => enabledTools.includes(tool.name)) : allTools,
     }));
 
     // Handle tool calls
     this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
       this.logDebug(`Handling tool request: ${request.params.name}`);
+      if (enabledTools && !enabledTools.includes(request.params.name)) {
+        return createStructuredError(
+          'TOOL_DISABLED',
+          `Tool ${request.params.name} is not enabled in the current GODOT_MCP profile.`
+        );
+      }
       switch (request.params.name) {
         case 'launch_editor':
           return await this.handleLaunchEditor(request.params.arguments);
         case 'run_project':
           return await this.handleRunProject(request.params.arguments);
         case 'get_debug_output':
-          return await this.handleGetDebugOutput();
+          return await this.handleGetDebugOutput(request.params.arguments);
         case 'stop_project':
           return await this.handleStopProject();
         case 'get_godot_version':
@@ -3224,17 +3609,21 @@ class GodotServer {
         case 'update_project_uids':
           return await this.handleUpdateProjectUids(request.params.arguments);
         case 'game_screenshot':
-          return await this.handleGameScreenshot();
+          return await this.handleGameScreenshot(request.params.arguments);
         case 'game_click':
           return await this.handleGameClick(request.params.arguments);
         case 'game_key_press':
           return await this.handleGameKeyPress(request.params.arguments);
+        case 'game_press_and_observe':
+          return await this.handleGamePressAndObserve(request.params.arguments);
         case 'game_mouse_move':
           return await this.handleGameMouseMove(request.params.arguments);
         case 'game_get_ui':
           return await this.handleGameGetUi();
         case 'game_get_scene_tree':
-          return await this.handleGameGetSceneTree();
+          return await this.handleGameGetSceneTree(request.params.arguments);
+        case 'game_probe':
+          return await this.handleGameProbe(request.params.arguments);
         // New runtime interaction tools
         case 'game_eval':
           return await this.handleGameEval(request.params.arguments);
@@ -3258,6 +3647,10 @@ class GodotServer {
           return await this.handleGamePerformance();
         case 'game_wait':
           return await this.handleGameWait(request.params.arguments);
+        case 'game_measure':
+          return await this.handleGameMeasure(request.params.arguments);
+        case 'game_await':
+          return await this.handleGameAwait(request.params.arguments);
         // Headless scene tools
         case 'read_scene':
           return await this.handleReadScene(request.params.arguments);
@@ -3322,6 +3715,8 @@ class GodotServer {
         // Project management tools
         case 'create_project':
           return await this.handleCreateProject(request.params.arguments);
+        case 'create_csharp_script':
+          return await this.handleCreateCsharpScript(request.params.arguments);
         case 'manage_autoloads':
           return await this.handleManageAutoloads(request.params.arguments);
         case 'manage_input_map':
@@ -3469,6 +3864,10 @@ class GodotServer {
           return await this.handleRenameFile(request.params.arguments);
         case 'manage_resource':
           return await this.handleManageResource(request.params.arguments);
+        case 'validate_script':
+          return await this.handleValidateScript(request.params.arguments);
+        case 'validate_scripts':
+          return await this.handleValidateScripts(request.params.arguments);
         case 'create_script':
           return await this.handleCreateScript(request.params.arguments);
         case 'manage_scene_signals':
@@ -3614,6 +4013,12 @@ class GodotServer {
       );
     }
 
+    if (!isPathWithinAllowedRoots(args.projectPath)) {
+      return createErrorResponse(
+        `Project path is outside the allowed roots (GODOT_MCP_ALLOWED_DIRS): ${args.projectPath}`
+      );
+    }
+
     try {
       // Check if the project directory exists and contains a project.godot file
       const projectFile = join(args.projectPath, 'project.godot');
@@ -3636,14 +4041,38 @@ class GodotServer {
       // Inject interaction server before launching
       this.injectInteractionServer(args.projectPath);
 
-      const cmdArgs = ['-d', '--path', args.projectPath];
+      // -d (GODOT_DEBUG_MODE) is opt-in only: under -d, any runtime OR
+      // compile script error (not just the documented null-deref case) can
+      // asynchronously drop the engine into a blocking stdin `debug>` REPL
+      // — including on eval calls whose own response already came back
+      // clean. Since stdin is 'ignore' below, that REPL hits EOF on its
+      // next read and the whole process dies, usually surfacing as an
+      // unrelated failure on the *next* command. Verified empirically
+      // (2026-08-09): with -d, both a GDScript compile error and `n.foo()`
+      // on a null reference killed the process within ~1s of the following
+      // command; without -d, the same errors print `SCRIPT ERROR:` to
+      // stderr (still caught by get_debug_output/game_get_errors) and the
+      // process survives, and `await get_tree().process_frame` inside eval
+      // works normally. Pass `debug: true` to opt back into -d for cases
+      // that genuinely need the Godot debugger.
+      const cmdArgs = args.debug ? ['-d', '--path', args.projectPath] : ['--path', args.projectPath];
       if (args.scene && validatePath(args.scene)) {
         this.logDebug(`Adding scene parameter: ${args.scene}`);
         cmdArgs.push(args.scene);
       }
+      if (Array.isArray(args.userArgs) && args.userArgs.length > 0) {
+        // Everything after `--` is left alone by Godot's own arg parser and
+        // reaches OS.get_cmdline_user_args() - e.g. an --mcp-driven flag a
+        // project's own save/state code can check for.
+        cmdArgs.push('--', ...args.userArgs.map((a: any) => String(a)));
+      }
 
       this.logDebug(`Running Godot project: ${args.projectPath}`);
-      const process = spawn(this.godotPath!, cmdArgs, { stdio: 'pipe' });
+      // stdin stays 'ignore' even in the debug:true case: if a debug>
+      // prompt is hit, giving the child no stdin means that prompt has
+      // nothing to block on from our side, and the TCP-based TIMEOUT
+      // handling (see gameCommand) still detects and reports it.
+      const process = spawn(this.godotPath!, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
       const output: string[] = [];
       const errors: string[] = [];
 
@@ -3671,6 +4100,7 @@ class GodotServer {
           this.gameConnection.projectPath = null;
         }
         if (this.activeProcess && this.activeProcess.process === process) {
+          this.lastExit = { output, errors, code };
           this.activeProcess = null;
         }
       });
@@ -3683,6 +4113,7 @@ class GodotServer {
       });
 
       this.activeProcess = { process, output, errors };
+      this.lastExit = null;
 
       // Start async TCP connection to the interaction server (fire-and-forget)
       this.connectToGame(args.projectPath).catch(err => {
@@ -3708,9 +4139,55 @@ class GodotServer {
   /**
    * Handle the get_debug_output tool
    */
-  private async handleGetDebugOutput() {
+  /**
+   * Cap debug output/error lines to the last `tailChars` characters (default
+   * 4000; 0 = unlimited), after an optional `since` index offset. Trims
+   * whole lines from the front rather than mid-line so the result stays
+   * readable.
+   */
+  private trimDebugLines(lines: string[], since?: number, tailChars?: number): string[] {
+    let result = since && since > 0 ? lines.slice(since) : lines;
+    const cap = tailChars === undefined ? 4000 : tailChars;
+    if (cap > 0) {
+      let total = 0;
+      let start = result.length;
+      for (let i = result.length - 1; i >= 0; i--) {
+        total += result[i].length + 1;
+        start = i;
+        if (total >= cap) break;
+      }
+      result = result.slice(start);
+    }
+    return result;
+  }
+
+  private async handleGetDebugOutput(args: any) {
+    args = normalizeParameters(args || {});
+    const since: number | undefined = typeof args.since === 'number' ? args.since : undefined;
+    const tailChars: number | undefined = typeof args.tailChars === 'number' ? args.tailChars : undefined;
+
     if (!this.activeProcess) {
-      return createErrorResponse(
+      if (this.lastExit) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  processExited: true,
+                  exitCode: this.lastExit.code,
+                  output: this.trimDebugLines(this.lastExit.output, since, tailChars),
+                  errors: this.trimDebugLines(this.lastExit.errors, since, tailChars),
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+      return createStructuredError(
+        'NOT_RUNNING',
         'No active Godot process.'
       );
     }
@@ -3721,8 +4198,8 @@ class GodotServer {
           type: 'text',
           text: JSON.stringify(
             {
-              output: this.activeProcess.output,
-              errors: this.activeProcess.errors,
+              output: this.trimDebugLines(this.activeProcess.output, since, tailChars),
+              errors: this.trimDebugLines(this.activeProcess.errors, since, tailChars),
             },
             null,
             2
@@ -3737,7 +4214,8 @@ class GodotServer {
    */
   private async handleStopProject() {
     if (!this.activeProcess) {
-      return createErrorResponse(
+      return createStructuredError(
+        'NOT_RUNNING',
         'No active Godot process to stop.'
       );
     }
@@ -3985,6 +4463,7 @@ class GodotServer {
                 name: projectName,
                 path: args.projectPath,
                 godotVersion: stdout.trim(),
+                isDotnet: this.isDotnetProject(args.projectPath),
                 structure: projectStructure,
               },
               null,
@@ -4456,18 +4935,42 @@ class GodotServer {
   /**
    * Handle the game_screenshot tool
    */
-  private async handleGameScreenshot() {
+  private async handleGameScreenshot(args?: any) {
     if (!this.activeProcess) {
-      return createErrorResponse('No active Godot process. Use run_project first.');
+      return createStructuredError('NOT_RUNNING', 'No active Godot process. Use run_project first.');
     }
     if (!this.gameConnection.connected) {
-      return createErrorResponse('Not connected to game interaction server. Wait a moment and try again.');
+      return createStructuredError('NOT_CONNECTED', 'Not connected to game interaction server. Wait a moment and try again.');
     }
 
+    args = normalizeParameters(args || {});
+    const maxDimension = args.maxDimension || 0;
+    const path: string | undefined = args.path || undefined;
+    if (path && !validatePath(path)) return createErrorResponse('Invalid path.');
+
     try {
-      const response = await this.sendGameCommand('screenshot');
+      const response = await this.sendGameCommand('screenshot', {
+        max_dimension: maxDimension,
+        ...(path ? { path } : {}),
+      });
       if (response.error) {
-        return createErrorResponse(`Screenshot failed: ${response.error}`);
+        return createStructuredError(classifyGameError(response.error), `Screenshot failed: ${response.error}`);
+      }
+      if (path) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                path: response.path,
+                bytes: response.bytes,
+                md5: response.md5,
+                width: response.width,
+                height: response.height,
+              }),
+            },
+          ],
+        };
       }
       return {
         content: [
@@ -4494,11 +4997,33 @@ class GodotServer {
   private async handleGameKeyPress(args: any) {
     args = args || {};
     if (!args.key && !args.action) return createErrorResponse('Must provide either "key" or "action" parameter.');
+    if (args.key && args.action) return createStructuredError('BAD_ARGS', 'Provide exactly one of "key" or "action", not both.');
     const params: Record<string, any> = {};
     if (args.key) params.key = args.key;
     if (args.action) params.action = args.action;
     if (args.pressed !== undefined) params.pressed = args.pressed;
     return this.gameCommand('key_press', args, () => params);
+  }
+
+  private async handleGamePressAndObserve(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.key && !args.action) return createErrorResponse('Must provide either "key" or "action" parameter.');
+    if (args.key && args.action) return createStructuredError('BAD_ARGS', 'Provide exactly one of "key" or "action", not both.');
+    // observeFrames physical frames at ~16.6ms each, plus compile/dispatch
+    // overhead; generous but still well under the bridge's 120s busy cap.
+    const observeFrames = Math.min(Math.max(args.observeFrames ?? 10, 1), 120);
+    return this.gameCommand(
+      'press_and_observe',
+      args,
+      a => ({
+        ...(a.key ? { key: a.key } : {}),
+        ...(a.action ? { action: a.action } : {}),
+        hold_frames: a.holdFrames ?? 1,
+        observe_frames: observeFrames,
+        observe: a.observe || '',
+      }),
+      30000
+    );
   }
 
   private async handleGameMouseMove(args: any) {
@@ -4511,8 +5036,23 @@ class GodotServer {
     return this.gameCommand('get_ui_elements', {}, () => ({}));
   }
 
-  private async handleGameGetSceneTree() {
-    return this.gameCommand('get_scene_tree', {}, () => ({}));
+  private async handleGameGetSceneTree(args: any) {
+    args = normalizeParameters(args || {});
+    return this.gameCommand('get_scene_tree', args, a => ({
+      root: a.root || '',
+      max_depth: a.maxDepth ?? 5,
+      max_nodes: a.maxNodes ?? 500,
+    }));
+  }
+
+  private async handleGameProbe(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.method) return createErrorResponse('method is required.');
+    return this.gameCommand('probe', args, a => ({
+      method: a.method,
+      args: a.args || {},
+      script: a.script || 'res://scripts/qa_probe.gd',
+    }));
   }
 
   private async handleGameEval(args: any) {
@@ -4546,7 +5086,10 @@ class GodotServer {
   private async handleGameGetNodeInfo(args: any) {
     args = normalizeParameters(args || {});
     if (!args.nodePath) return createErrorResponse('nodePath is required.');
-    return this.gameCommand('get_node_info', args, a => ({ node_path: a.nodePath }));
+    return this.gameCommand('get_node_info', args, a => ({
+      node_path: a.nodePath,
+      include: Array.isArray(a.include) ? a.include : ['children'],
+    }));
   }
 
   private async handleGameInstantiateScene(args: any) {
@@ -4578,7 +5121,41 @@ class GodotServer {
   }
 
   private async handleGameWait(args: any) {
-    return this.gameCommand('wait', args, a => ({ frames: a.frames || 1 }), 30000);
+    return this.gameCommand('wait', args, a => ({ frames: a.frames || 1, frame_type: a.frameType || 'render' }), 30000);
+  }
+
+  private async handleGameMeasure(args: any) {
+    args = normalizeParameters(args || {});
+    // 60s worth of physics frames at 60Hz; keeps the bridge's single _busy
+    // slot bounded well under BUSY_TIMEOUT (120s) even at time_scale 1.0.
+    const physicsFrames = Math.min(Math.max(args.physicsFrames ?? 30, 1), 3600);
+    return this.gameCommand(
+      'measure',
+      args,
+      a => ({
+        physics_frames: physicsFrames,
+        expr_before: a.exprBefore || '',
+        expr_after: a.exprAfter || '',
+        ...(a.timeScale !== undefined ? { time_scale: a.timeScale } : {}),
+        metrics: Array.isArray(a.metrics) ? a.metrics : [],
+      }),
+      75000
+    );
+  }
+
+  private async handleGameAwait(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.condition) return createErrorResponse('condition is required.');
+    // Matches the bridge's own clamp (_cmd_await_condition) so the socket
+    // timeout we set here always exceeds however long the bridge can
+    // actually spend polling.
+    const timeoutMs = Math.min(Math.max(args.timeoutMs ?? 10000, 1), 30000);
+    return this.gameCommand(
+      'await_condition',
+      args,
+      a => ({ condition: a.condition, timeout_ms: timeoutMs, poll: a.poll || 'frame' }),
+      timeoutMs + 5000
+    );
   }
 
 
@@ -5007,7 +5584,7 @@ class GodotServer {
 
   private async handleGameGetErrors() {
     if (!this.activeProcess)
-      return createErrorResponse('No active Godot process. Use run_project first.');
+      return createStructuredError('NOT_RUNNING', 'No active Godot process. Use run_project first.');
     const errors = this.activeProcess.errors.slice(this.lastErrorIndex);
     this.lastErrorIndex = this.activeProcess.errors.length;
     return { content: [{ type: 'text', text: JSON.stringify({ count: errors.length, errors }, null, 2) }] };
@@ -5015,7 +5592,7 @@ class GodotServer {
 
   private async handleGameGetLogs() {
     if (!this.activeProcess)
-      return createErrorResponse('No active Godot process. Use run_project first.');
+      return createStructuredError('NOT_RUNNING', 'No active Godot process. Use run_project first.');
     const logs = this.activeProcess.output.slice(this.lastLogIndex);
     this.lastLogIndex = this.activeProcess.output.length;
     return { content: [{ type: 'text', text: JSON.stringify({ count: logs.length, logs }, null, 2) }] };
@@ -5081,11 +5658,77 @@ class GodotServer {
       const projectFile = join(args.projectPath, 'project.godot');
       if (existsSync(projectFile))
         return createErrorResponse('A project.godot already exists at this path.');
-      const content = `; Engine configuration file.\n; Generated by Godot MCP.\n\nconfig_version=5\n\n[application]\n\nconfig/name="${args.projectName}"\nconfig/features=PackedStringArray("4.3")\n`;
+      const isDotnet = args.dotnet === true;
+      const assemblyName = toDotnetIdentifier(args.projectName);
+      const features = generateGodotProjectFeatures(isDotnet);
+      let content = `; Engine configuration file.\n; Generated by Godot MCP.\n\nconfig_version=5\n\n[application]\n\nconfig/name="${args.projectName}"\nconfig/features=${features}\n`;
+      if (isDotnet) {
+        content += `\n[dotnet]\n\nproject/assembly_name="${assemblyName}"\n`;
+      }
       writeFileSync(projectFile, content, 'utf8');
-      return { content: [{ type: 'text', text: `Project "${args.projectName}" created at ${args.projectPath}` }] };
+      if (isDotnet) {
+        const sdkVersion = (await this.detectGodotNetSdkVersion()) ?? undefined;
+        writeFileSync(join(args.projectPath, `${assemblyName}.csproj`), generateCsprojContent(args.projectName, sdkVersion), 'utf8');
+      }
+      return { content: [{ type: 'text', text: `Project "${args.projectName}" created at ${args.projectPath}${isDotnet ? ' (Godot .NET / C#)' : ''}` }] };
     } catch (error: any) {
       return createErrorResponse(`Failed to create project: ${error?.message || 'Unknown error'}`);
+    }
+  }
+
+  private isDotnetProject(projectPath: string): boolean {
+    try {
+      return readdirSync(projectPath).some(entry => entry.toLowerCase().endsWith('.csproj'));
+    } catch {
+      return false;
+    }
+  }
+
+  private async detectGodotNetSdkVersion(): Promise<string | null> {
+    try {
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) return null;
+      const { stdout } = await execFileAsync(this.godotPath, ['--version'], { timeout: 10000 });
+      const match = stdout.trim().match(/^(\d+)\.(\d+)(?:\.\d+)?\.stable\b/);
+      if (!match) return null;
+      return `${match[1]}.${match[2]}.0`;
+    } catch {
+      return null;
+    }
+  }
+
+  private async handleCreateCsharpScript(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.projectPath || !args.scriptPath) return createErrorResponse('projectPath and scriptPath are required.');
+    if (!validatePath(args.projectPath) || !validatePath(args.scriptPath)) return createErrorResponse('Invalid path.');
+    const projectFile = join(args.projectPath, 'project.godot');
+    if (!existsSync(projectFile)) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
+    if (!this.isDotnetProject(args.projectPath))
+      return createErrorResponse('Not a Godot .NET project (no .csproj found). Use create_project with dotnet: true first.');
+    if (!/\.cs$/i.test(args.scriptPath))
+      return createErrorResponse('scriptPath must end with .cs');
+    const fileBase = basename(args.scriptPath).replace(/\.cs$/i, '');
+    if (!isValidCsharpIdentifier(fileBase))
+      return createErrorResponse(`Invalid C# script file name "${fileBase}.cs": the name must be a valid class name (letters, digits, underscore; not starting with a digit), because Godot requires the class name to match the file name.`);
+    if (args.className && args.className !== fileBase)
+      return createErrorResponse(`className "${args.className}" must match the script file name "${fileBase}" for Godot to attach the script.`);
+    try {
+      const fullPath = join(args.projectPath, args.scriptPath);
+      const dir = dirname(fullPath);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      let source = args.source;
+      if (!source) {
+        source = generateCsharpScriptSource({
+          className: fileBase,
+          baseClass: args.baseClass,
+          namespaceName: args.namespaceName,
+          methods: Array.isArray(args.methods) ? args.methods : undefined,
+        });
+      }
+      writeFileSync(fullPath, source, 'utf8');
+      return { content: [{ type: 'text', text: `C# script created at ${args.scriptPath}` }] };
+    } catch (error: any) {
+      return createErrorResponse(`create_csharp_script failed: ${error?.message || 'Unknown error'}`);
     }
   }
 
@@ -5160,10 +5803,43 @@ class GodotServer {
         if (!args.actionName)
           return createErrorResponse('actionName is required for add action.');
         const deadzone = args.deadzone !== undefined ? args.deadzone : 0.5;
-        let events = '';
+        const escapedName = args.actionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        let newEventObj = '';
+        let scancode = 0;
         if (args.key) {
-          events = `, "events": [Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"","device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,"meta_pressed":false,"pressed":false,"keycode":0,"physical_keycode":${this.keyNameToScancode(args.key)},"key_label":0,"unicode":0,"location":0,"echo":false,"script":null)]`;
+          scancode = this.keyNameToScancode(args.key);
+          newEventObj = `Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"","device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,"meta_pressed":false,"pressed":false,"keycode":0,"physical_keycode":${scancode},"key_label":0,"unicode":0,"location":0,"echo":false,"script":null)`;
         }
+
+        // Look for an existing top-level entry for this action so we can merge
+        // the new event into it instead of appending a duplicate `actionname=` line.
+        const existingActionPattern = new RegExp(`^${escapedName}\\s*=\\s*\\{[\\s\\S]*?\\}\\s*$`, 'm');
+        const existingMatch = content.match(existingActionPattern);
+
+        if (existingMatch) {
+          const block = existingMatch[0];
+          const deadzoneMatch = block.match(/"deadzone"\s*:\s*([\d.eE+-]+)/);
+          const existingDeadzone = deadzoneMatch ? deadzoneMatch[1] : String(deadzone);
+          const eventsMatch = block.match(/"events"\s*:\s*\[([\s\S]*)\]\s*\}\s*$/);
+          const existingEvents = eventsMatch ? eventsMatch[1] : '';
+          let mergedEvents = existingEvents;
+          if (newEventObj) {
+            const dupPattern = new RegExp(`"physical_keycode"\\s*:\\s*${scancode}\\b`);
+            if (!dupPattern.test(existingEvents)) {
+              mergedEvents = existingEvents.trim().length > 0
+                ? `${existingEvents}, ${newEventObj}`
+                : newEventObj;
+            }
+          }
+          const newBlock = mergedEvents.trim().length > 0
+            ? `${args.actionName}={"deadzone": ${existingDeadzone}, "events": [${mergedEvents}]}`
+            : `${args.actionName}={"deadzone": ${existingDeadzone}}`;
+          content = content.replace(existingActionPattern, newBlock);
+          writeFileSync(projectFile, content, 'utf8');
+          return { content: [{ type: 'text', text: `Input action "${args.actionName}" updated (event merged into existing action).` }] };
+        }
+
+        const events = newEventObj ? `, "events": [${newEventObj}]` : '';
         const inputLine = `${args.actionName}={"deadzone": ${deadzone}${events}}`;
         if (content.includes('[input]')) {
           content = content.replace('[input]', `[input]\n\n${inputLine}`);
@@ -5609,7 +6285,7 @@ class GodotServer {
       node_path: a.nodePath, action: a.action, method: a.method,
       ...(a.args ? { args: a.args } : {}),
       ...(a.mode ? { mode: a.mode } : {}),
-      ...(a.sync ? { sync: a.sync } : {}),
+      ...(a.sync !== undefined ? { sync: a.sync } : {}),
       ...(a.channel !== undefined ? { channel: a.channel } : {}),
     }));
   }
@@ -5899,6 +6575,8 @@ class GodotServer {
       ...(a.parentPath ? { parent_path: a.parentPath } : {}),
       ...(a.nodePath ? { node_path: a.nodePath } : {}),
       ...(a.layer !== undefined ? { layer: a.layer } : {}),
+      ...(a.offset ? { offset: a.offset } : {}),
+      ...(a.visible !== undefined ? { visible: a.visible } : {}),
       ...(a.color ? { color: a.color } : {}),
       ...(a.name ? { name: a.name } : {}),
     }));
@@ -5916,7 +6594,9 @@ class GodotServer {
       ...(a.radius !== undefined ? { radius: a.radius } : {}),
       ...(a.rect ? { rect: a.rect } : {}),
       ...(a.points ? { points: a.points } : {}),
+      ...(a.position ? { position: a.position } : {}),
       ...(a.text ? { text: a.text } : {}),
+      ...(a.fontSize !== undefined ? { font_size: a.fontSize } : {}),
       ...(a.color ? { color: a.color } : {}),
       ...(a.width !== undefined ? { width: a.width } : {}),
       ...(a.filled !== undefined ? { filled: a.filled } : {}),
@@ -5933,6 +6613,7 @@ class GodotServer {
       ...(a.color ? { color: a.color } : {}),
       ...(a.energy !== undefined ? { energy: a.energy } : {}),
       ...(a.range !== undefined ? { range: a.range } : {}),
+      ...(a.points ? { points: a.points } : {}),
       ...(a.name ? { name: a.name } : {}),
     }));
   }
@@ -5947,6 +6628,8 @@ class GodotServer {
       ...(a.motionScale ? { motion_scale: a.motionScale } : {}),
       ...(a.motionOffset ? { motion_offset: a.motionOffset } : {}),
       ...(a.mirroring ? { mirroring: a.mirroring } : {}),
+      ...(a.scrollOffset ? { scroll_offset: a.scrollOffset } : {}),
+      ...(a.scrollBaseOffset ? { scroll_base_offset: a.scrollBaseOffset } : {}),
       ...(a.name ? { name: a.name } : {}),
     }));
   }
@@ -5984,6 +6667,14 @@ class GodotServer {
       ...(a.nodePath ? { node_path: a.nodePath } : {}),
       ...(a.from ? { from: a.from } : {}),
       ...(a.to ? { to: a.to } : {}),
+      ...(a.position ? { position: a.position } : {}),
+      ...(a.point ? { point: a.point } : {}),
+      ...(a.radius !== undefined ? { radius: a.radius } : {}),
+      ...(a.size ? { size: a.size } : {}),
+      ...(a.shapeType ? { shape_type: a.shapeType } : {}),
+      ...(a.maxResults !== undefined ? { max_results: a.maxResults } : {}),
+      ...(a.collideWithAreas !== undefined ? { collide_with_areas: a.collideWithAreas } : {}),
+      ...(a.collideWithBodies !== undefined ? { collide_with_bodies: a.collideWithBodies } : {}),
       ...(a.collisionMask !== undefined ? { collision_mask: a.collisionMask } : {}),
     }), 15000);
   }
@@ -6027,6 +6718,7 @@ class GodotServer {
       ...(a.effectType ? { effect_type: a.effectType } : {}),
       ...(a.index !== undefined ? { index: a.index } : {}),
       ...(a.properties ? { properties: a.properties } : {}),
+      ...(a.enabled !== undefined ? { enabled: a.enabled } : {}),
     }));
   }
 
@@ -6080,6 +6772,189 @@ class GodotServer {
       projectPath: a.projectPath,
       params: { resourcePath: a.resourcePath, action: a.action, ...(a.properties ? { properties: a.properties } : {}) },
     }));
+  }
+
+  private async runGdScriptCheck(
+    projectPath: string,
+    scriptFull: string
+  ): Promise<{ completed: boolean; errors: ReturnType<typeof parseGodotScriptDiagnostics>; error?: string }> {
+    let output = '';
+    let failed = false;
+    // res:// path of the target script, relative to the project root.
+    const scriptRes = `res://${relative(projectPath, scriptFull).replace(/\\/g, '/')}`;
+    try {
+      // NOTE: this deliberately does NOT use `--check-only --script <path>`.
+      // That mode parses/compiles the script from Object._init(), which runs
+      // before Main::start() registers project autoload singletons, so only
+      // one autoload (whichever the engine happens to resolve first) is ever
+      // visible — every other autoload reference is misreported as
+      // "Identifier not found". validate_script.gd instead loads the target
+      // script from SceneTree._initialize(), which runs after autoloads are
+      // live, so all of them resolve correctly while genuine compile errors
+      // are still reported the same way.
+      const { stdout, stderr } = await execFileAsync(
+        this.godotPath!,
+        ['--headless', '--path', projectPath, '--script', this.validateScriptPath, scriptRes],
+        { timeout: 30000, maxBuffer: 16 * 1024 * 1024 }
+      );
+      output = `${stdout ?? ''}${stderr ?? ''}`;
+    } catch (error: any) {
+      failed = true;
+      output = `${error?.stdout ?? ''}${error?.stderr ?? ''}`;
+      const aborted = error?.killed === true || error?.signal != null ||
+        error?.code === 'ETIMEDOUT' || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      if (aborted) return { completed: false, errors: [], error: 'Godot timed out or produced too much output' };
+      if (!output) return { completed: false, errors: [], error: error?.message || 'Unknown error' };
+    }
+    const errors = parseGodotScriptDiagnostics(output);
+    if (errors.length === 0 && failed) {
+      const tail = output.trim().split(/\r?\n/).slice(-6).join(' ');
+      return { completed: false, errors: [], error: `Godot exited with an error: ${tail}` };
+    }
+    return { completed: true, errors };
+  }
+
+  private async handleValidateScript(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.projectPath || !args.scriptPath) return createErrorResponse('projectPath and scriptPath are required.');
+    if (!validatePath(args.projectPath) || !validatePath(args.scriptPath)) return createErrorResponse('Invalid path.');
+    if (!/\.gd$/i.test(args.scriptPath)) return createErrorResponse('validate_script only checks GDScript (.gd) files.');
+    const projectFile = join(args.projectPath, 'project.godot');
+    if (!existsSync(projectFile)) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
+    const scriptFull = join(args.projectPath, args.scriptPath);
+    if (!existsSync(scriptFull)) return createErrorResponse(`Script does not exist: ${args.scriptPath}`);
+    if (!this.godotPath) {
+      await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path');
+    }
+    const check = await this.runGdScriptCheck(args.projectPath, scriptFull);
+    if (!check.completed)
+      return createErrorResponse(`validate_script could not check the script; ${check.error}`);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({ valid: check.errors.length === 0, scriptPath: args.scriptPath, errorCount: check.errors.length, errors: check.errors }, null, 2),
+        },
+      ],
+    };
+  }
+
+  private async listChangedGdFiles(projectPath: string): Promise<{ files?: string[]; error?: string }> {
+    const git = (gitArgs: string[]) =>
+      execFileAsync('git', ['-c', 'core.quotepath=false', '-C', projectPath, ...gitArgs], { timeout: 15000, maxBuffer: 16 * 1024 * 1024 });
+    try {
+      await git(['rev-parse', '--is-inside-work-tree']);
+    } catch {
+      return { error: 'Not a git repository (or git is unavailable). Use scope: "all" or pass scriptPaths.' };
+    }
+    try {
+      const outputs = await Promise.all([
+        git(['diff', '--name-only', '--relative']),
+        git(['diff', '--name-only', '--relative', '--cached']),
+        git(['ls-files', '--others', '--exclude-standard']),
+      ]);
+      return { files: collectGdPaths(outputs.map(o => o.stdout ?? '')) };
+    } catch (error: any) {
+      return { error: `Failed to list changed files: ${error?.message || 'Unknown error'}` };
+    }
+  }
+
+  private listAllGdFiles(projectPath: string): string[] {
+    const results: string[] = [];
+    const skipDirs = new Set(['.godot', '.git', 'node_modules', '.import']);
+    const walk = (dir: string) => {
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (skipDirs.has(entry.name) || entry.name.startsWith('.')) continue;
+          walk(join(dir, entry.name));
+        } else if (entry.isFile() && /\.gd$/i.test(entry.name)) {
+          results.push(relative(projectPath, join(dir, entry.name)).replace(/\\/g, '/'));
+        }
+      }
+    };
+    walk(projectPath);
+    return results;
+  }
+
+  private async handleValidateScripts(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.projectPath) return createErrorResponse('projectPath is required.');
+    if (!validatePath(args.projectPath)) return createErrorResponse('Invalid path.');
+    const projectFile = join(args.projectPath, 'project.godot');
+    if (!existsSync(projectFile)) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
+    if (!this.godotPath) {
+      await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path');
+    }
+
+    let scope: string;
+    let candidates: string[];
+    const explicit = Array.isArray(args.scriptPaths) && args.scriptPaths.length > 0;
+    if (explicit) {
+      scope = 'explicit';
+      candidates = args.scriptPaths.map((p: any) => String(p));
+    } else if (args.scope === undefined || args.scope === 'changed') {
+      scope = 'changed';
+      const changed = await this.listChangedGdFiles(args.projectPath);
+      if (changed.error) return createErrorResponse(changed.error);
+      candidates = changed.files!;
+    } else if (args.scope === 'all') {
+      scope = 'all';
+      candidates = this.listAllGdFiles(args.projectPath);
+    } else {
+      return createErrorResponse(`Invalid scope "${args.scope}". Use "changed" or "all", or pass scriptPaths.`);
+    }
+
+    const results: any[] = [];
+    let filesWithErrors = 0;
+    const toCheck: string[] = [];
+    for (const rel of candidates) {
+      if (!/\.gd$/i.test(rel) || !validatePath(rel)) {
+        if (explicit) results.push({ scriptPath: rel, checked: false, error: 'Not a valid .gd path' });
+        continue;
+      }
+      if (!existsSync(join(args.projectPath, rel))) {
+        if (explicit) results.push({ scriptPath: rel, checked: false, error: 'Script does not exist' });
+        continue;
+      }
+      toCheck.push(rel);
+    }
+
+    const MAX_BATCH = 60;
+    if (toCheck.length > MAX_BATCH)
+      return createErrorResponse(`Too many scripts to validate (${toCheck.length} > ${MAX_BATCH}). Narrow the scope or pass an explicit scriptPaths list.`);
+
+    for (const rel of toCheck) {
+      const check = await this.runGdScriptCheck(args.projectPath, join(args.projectPath, rel));
+      if (!check.completed) {
+        results.push({ scriptPath: rel, checked: false, error: check.error });
+      } else {
+        if (check.errors.length > 0) filesWithErrors++;
+        results.push({ scriptPath: rel, checked: true, valid: check.errors.length === 0, errorCount: check.errors.length, errors: check.errors });
+      }
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            scope,
+            fileCount: results.length,
+            filesWithErrors,
+            allValid: filesWithErrors === 0 && results.every(r => r.checked !== false),
+            results,
+          }, null, 2),
+        },
+      ],
+    };
   }
 
   private async handleCreateScript(args: any) {

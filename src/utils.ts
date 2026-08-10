@@ -81,6 +81,14 @@ export const PARAMETER_MAPPINGS: Record<string, string> = {
   'animation_name': 'animationName',
   'loop_mode': 'loopMode',
   'max_depth': 'maxDepth',
+  'max_nodes': 'maxNodes',
+  'tail_chars': 'tailChars',
+  'physics_frames': 'physicsFrames',
+  'expr_before': 'exprBefore',
+  'expr_after': 'exprAfter',
+  'timeout_ms': 'timeoutMs',
+  'hold_frames': 'holdFrames',
+  'observe_frames': 'observeFrames',
   'gravity_scale': 'gravityScale',
   'linear_velocity': 'linearVelocity',
   'angular_velocity': 'angularVelocity',
@@ -152,6 +160,7 @@ export const PARAMETER_MAPPINGS: Record<string, string> = {
   'scaling_scale': 'scalingScale',
   'source_path': 'sourcePath',
   'new_name': 'newName',
+  'script_paths': 'scriptPaths',
 };
 
 export const REVERSE_PARAMETER_MAPPINGS: Record<string, string> = Object.fromEntries(
@@ -209,8 +218,56 @@ export function validatePath(path: string): boolean {
   return true;
 }
 
-export function createErrorResponse(message: string): any {
-  console.error(`[SERVER] Error response: ${message}`);
+/**
+ * Small error-code taxonomy for structured error responses. Not exhaustive —
+ * only the central chokepoints (gameCommand pre-checks, sendGameCommand
+ * timeouts, lifecycle boundary, and a couple of explicitly-validated
+ * handlers) use anything other than the generic 'ERROR' code. The 110+
+ * individual game_* handlers keep using createErrorResponse/'ERROR' unless
+ * noted otherwise.
+ */
+export const ErrorCodes = {
+  ERROR: 'ERROR', // generic/unclassified error (createErrorResponse default)
+  NOT_RUNNING: 'NOT_RUNNING', // no active Godot process
+  NOT_CONNECTED: 'NOT_CONNECTED', // game interaction TCP socket is down
+  TIMEOUT: 'TIMEOUT', // a game command did not respond in time
+  EVAL_COMPILE: 'EVAL_COMPILE', // game_eval code failed to compile/run
+  BAD_ARGS: 'BAD_ARGS', // caller supplied invalid/conflicting arguments
+  GAME_ERROR: 'GAME_ERROR', // the game returned a runtime error not classified above
+  TOOL_DISABLED: 'TOOL_DISABLED', // tool not present in the active GODOT_MCP profile
+} as const;
+
+export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
+
+/**
+ * Classify a `response.error` message from the game interaction server into
+ * one of the ErrorCodes buckets, so all ~110 game_* tools get a
+ * machine-readable code at the gameCommand chokepoint without per-handler
+ * changes. Best-effort text matching against the bridge's known message
+ * shapes (see src/scripts/mcp_interaction_server.gd) — defaults to
+ * GAME_ERROR when nothing more specific matches.
+ */
+export function classifyGameError(message: string): ErrorCode {
+  const msg = message || '';
+  if (/failed to compile gdscript/i.test(msg)) return ErrorCodes.EVAL_COMPILE;
+  if (
+    /not found\b|is required\b|invalid \w|must provide|is not a\b|unknown (key|type)|expected json|out of (bounds|range)/i.test(
+      msg
+    )
+  ) {
+    return ErrorCodes.BAD_ARGS;
+  }
+  return ErrorCodes.GAME_ERROR;
+}
+
+/**
+ * Build a structured error response carrying a machine-readable `code` in
+ * addition to the human-readable text content. Superset of the plain
+ * { content, isError } shape returned by createErrorResponse, so existing
+ * callers that only look at `.content`/`.isError` are unaffected.
+ */
+export function createStructuredError(code: string, message: string): any {
+  console.error(`[SERVER] Error response [${code}]: ${message}`);
 
   return {
     content: [
@@ -220,7 +277,12 @@ export function createErrorResponse(message: string): any {
       },
     ],
     isError: true,
+    code,
   };
+}
+
+export function createErrorResponse(message: string): any {
+  return createStructuredError(ErrorCodes.ERROR, message);
 }
 
 export function isGodot44OrLater(version: string): boolean {
@@ -231,4 +293,142 @@ export function isGodot44OrLater(version: string): boolean {
     return major > 4 || (major === 4 && minor >= 4);
   }
   return false;
+}
+
+export interface ScriptDiagnostic {
+  message: string;
+  file?: string;
+  line?: number;
+}
+
+export function parseGodotScriptDiagnostics(output: string): ScriptDiagnostic[] {
+  const lines = (output || '').split(/\r?\n/);
+  const diagnostics: ScriptDiagnostic[] = [];
+  const locRe = /\((res:\/\/.+):(\d+)\)/;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/SCRIPT ERROR:\s*(.+?)\s*$/);
+    if (!m) continue;
+    const message = m[1].replace(/^Parse Error:\s*/, '');
+    let file: string | undefined;
+    let line: number | undefined;
+    for (const j of [i + 1, i]) {
+      if (j >= lines.length) continue;
+      const loc = lines[j].match(locRe);
+      if (loc) {
+        file = loc[1];
+        line = parseInt(loc[2], 10);
+        break;
+      }
+    }
+    diagnostics.push({ message, ...(file ? { file } : {}), ...(line !== undefined ? { line } : {}) });
+  }
+  return diagnostics;
+}
+
+export function collectGdPaths(outputs: string[]): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const out of outputs) {
+    for (const rawLine of (out || '').split(/\r?\n/)) {
+      const filePath = rawLine.trim().replace(/\\/g, '/');
+      if (!/\.gd$/i.test(filePath)) continue;
+      if (!seen.has(filePath)) {
+        seen.add(filePath);
+        result.push(filePath);
+      }
+    }
+  }
+  return result;
+}
+
+export const DEFAULT_GODOT_NET_SDK_VERSION = '4.4.0';
+export const DEFAULT_DOTNET_TARGET_FRAMEWORK = 'net8.0';
+
+export function toDotnetIdentifier(name: string): string {
+  const cleaned = (name || '').replace(/[^A-Za-z0-9_]/g, '_');
+  if (cleaned.length === 0) return 'Game';
+  return /^[0-9]/.test(cleaned) ? '_' + cleaned : cleaned;
+}
+
+export function toDotnetNamespace(name: string): string {
+  return (name || '')
+    .split('.')
+    .map(seg => toDotnetIdentifier(seg))
+    .join('.');
+}
+
+export function isValidCsharpIdentifier(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+}
+
+export function generateGodotProjectFeatures(isDotnet: boolean, version: string = '4.4'): string {
+  return isDotnet
+    ? `PackedStringArray("${version}", "C#")`
+    : `PackedStringArray("${version}")`;
+}
+
+export function generateCsprojContent(
+  projectName: string,
+  sdkVersion: string = DEFAULT_GODOT_NET_SDK_VERSION,
+  targetFramework: string = DEFAULT_DOTNET_TARGET_FRAMEWORK
+): string {
+  const rootNamespace = toDotnetIdentifier(projectName);
+  return `<Project Sdk="Godot.NET.Sdk/${sdkVersion}">
+  <PropertyGroup>
+    <TargetFramework>${targetFramework}</TargetFramework>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <Nullable>enable</Nullable>
+    <RootNamespace>${rootNamespace}</RootNamespace>
+  </PropertyGroup>
+</Project>
+`;
+}
+
+export interface CsharpScriptOptions {
+  className: string;
+  baseClass?: string;
+  namespaceName?: string;
+  methods?: string[];
+}
+
+const CSHARP_GODOT_OVERRIDES: Record<string, string> = {
+  _Ready: 'public override void _Ready()',
+  _Process: 'public override void _Process(double delta)',
+  _PhysicsProcess: 'public override void _PhysicsProcess(double delta)',
+  _Input: 'public override void _Input(InputEvent @event)',
+  _UnhandledInput: 'public override void _UnhandledInput(InputEvent @event)',
+  _EnterTree: 'public override void _EnterTree()',
+  _ExitTree: 'public override void _ExitTree()',
+};
+
+export function generateCsharpScriptSource(opts: CsharpScriptOptions): string {
+  const className = toDotnetIdentifier(opts.className);
+  const baseClass = (opts.baseClass && opts.baseClass.trim()) || 'Node';
+  const indent = opts.namespaceName ? '\t\t' : '\t';
+  const bodyIndent = indent + '\t';
+
+  const methodBlocks: string[] = [];
+  const seenMethods = new Set<string>();
+  for (const raw of opts.methods || []) {
+    const name = String(raw).trim();
+    if (!name || seenMethods.has(name)) continue;
+    seenMethods.add(name);
+    const signature = CSHARP_GODOT_OVERRIDES[name] || `public void ${toDotnetIdentifier(name)}()`;
+    methodBlocks.push(`${indent}${signature}\n${indent}{\n${bodyIndent}\n${indent}}`);
+  }
+  const body = methodBlocks.length > 0 ? methodBlocks.join('\n\n') : `${indent}`;
+
+  const classIndent = opts.namespaceName ? '\t' : '';
+  const classBlock =
+    `${classIndent}public partial class ${className} : ${baseClass}\n` +
+    `${classIndent}{\n` +
+    `${body}\n` +
+    `${classIndent}}`;
+
+  const lines = ['using Godot;', ''];
+  if (opts.namespaceName) {
+    lines.push(`namespace ${toDotnetNamespace(opts.namespaceName)};`, '');
+  }
+  lines.push(classBlock, '');
+  return lines.join('\n');
 }
