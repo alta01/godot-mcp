@@ -225,10 +225,32 @@ export const ErrorCodes = {
   TIMEOUT: 'TIMEOUT', // a game command did not respond in time
   EVAL_COMPILE: 'EVAL_COMPILE', // game_eval code failed to compile/run
   BAD_ARGS: 'BAD_ARGS', // caller supplied invalid/conflicting arguments
+  GAME_ERROR: 'GAME_ERROR', // the game returned a runtime error not classified above
   TOOL_DISABLED: 'TOOL_DISABLED', // tool not present in the active GODOT_MCP profile
 } as const;
 
 export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
+
+/**
+ * Classify a `response.error` message from the game interaction server into
+ * one of the ErrorCodes buckets, so all ~110 game_* tools get a
+ * machine-readable code at the gameCommand chokepoint without per-handler
+ * changes. Best-effort text matching against the bridge's known message
+ * shapes (see src/scripts/mcp_interaction_server.gd) — defaults to
+ * GAME_ERROR when nothing more specific matches.
+ */
+export function classifyGameError(message: string): ErrorCode {
+  const msg = message || '';
+  if (/failed to compile gdscript/i.test(msg)) return ErrorCodes.EVAL_COMPILE;
+  if (
+    /not found\b|is required\b|invalid \w|must provide|is not a\b|unknown (key|type)|expected json|out of (bounds|range)/i.test(
+      msg
+    )
+  ) {
+    return ErrorCodes.BAD_ARGS;
+  }
+  return ErrorCodes.GAME_ERROR;
+}
 
 /**
  * Build a structured error response carrying a machine-readable `code` in

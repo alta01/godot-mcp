@@ -31,6 +31,7 @@ import {
   validatePath,
   createErrorResponse,
   createStructuredError,
+  classifyGameError,
   isGodot44OrLater,
   generateGodotProjectFeatures,
   generateCsprojContent,
@@ -105,6 +106,11 @@ interface GameConnection {
 class GodotServer {
   private server: Server;
   private activeProcess: GodotProcess | null = null;
+  // Snapshot of the last process's output/errors, taken right before
+  // activeProcess is nulled on exit, so get_debug_output can still explain
+  // *why* the process is gone (e.g. a script error under -d) instead of
+  // just reporting NOT_RUNNING with no diagnostic trail.
+  private lastExit: { output: string[]; errors: string[]; code: number | null } | null = null;
   private godotPath: string | null = null;
   private operationsScriptPath: string;
   private interactionScriptPath: string;
@@ -236,7 +242,7 @@ class GodotServer {
 
       // Try to execute Godot with --version flag
       // Using execFileAsync with argument array to prevent command injection
-      await execFileAsync(path, ['--version']);
+      await execFileAsync(path, ['--version'], { timeout: 15000 });
 
       this.logDebug(`Valid Godot path: ${path}`);
       this.validatedPaths.set(path, true);
@@ -615,27 +621,29 @@ class GodotServer {
     args = normalizeParameters(args || {});
     try {
       const response = await this.sendGameCommand(name, argsFn(args), timeoutMs);
-      if (response.error) return createErrorResponse(`${name} failed: ${response.error}`);
+      if (response.error) return createStructuredError(classifyGameError(response.error), `${name} failed: ${response.error}`);
       return { content: [{ type: 'text', text: JSON.stringify(response, null, 2) }] };
     } catch (error: any) {
       const message = error?.message || 'Unknown error';
       const timedOut = /timed out/i.test(message);
-      if (name === 'eval' && timedOut) {
-        // See the comment on sendGameCommand(): a runtime error in the
-        // evaluated GDScript can drop the engine into a blocking stdin
-        // debug> REPL. We can't type at that prompt from here, so mark the
-        // connection unhealthy immediately instead of letting every later
-        // call silently time out again.
+      if (timedOut) {
+        // A timeout on ANY game command (not just eval) can mean the engine
+        // dropped into a blocking stdin debug> REPL after a script error
+        // (run_project's -d flag; see the comment there). Since stdin is
+        // 'ignore', that REPL then kills the whole process on its next
+        // read, so mark the connection unhealthy now instead of letting
+        // every later call silently time out again.
+        const tail = (this.activeProcess?.output || []).slice(-20).join('\n');
+        const wedged = /debug>/i.test(tail);
         this.gameConnection.connected = false;
         return createStructuredError(
           'TIMEOUT',
-          `game_eval timed out (${message}). The Godot engine may be stuck in a debugger break ` +
-            `("debug>" prompt) after a runtime error in the evaluated code. Recover with ` +
-            `stop_project, then run_project.`
+          wedged
+            ? `${name} timed out (${message}). The Godot engine is stuck in a debugger break ` +
+                `("debug>" prompt) after a script error. Recover with stop_project, then run_project.`
+            : `${name} timed out (${message}). Recover with stop_project, then run_project if the ` +
+                `connection does not come back on its own.`
         );
-      }
-      if (timedOut) {
-        return createStructuredError('TIMEOUT', `${name} failed: ${message}`);
       }
       return createErrorResponse(`${name} failed: ${message}`);
     }
@@ -660,7 +668,9 @@ class GodotServer {
       if (stderr && stderr.includes('Failed to')) return createErrorResponse(`${operation} failed: ${stderr}`);
       return { content: [{ type: 'text', text: `${operation} succeeded.\n\nOutput: ${stdout}` }] };
     } catch (error: any) {
-      return createErrorResponse(`${operation} failed: ${error?.message || 'Unknown error'}`);
+      const message = error?.message || 'Unknown error';
+      if (/timed out/i.test(message)) return createStructuredError('TIMEOUT', `${operation} failed: ${message}`);
+      return createErrorResponse(`${operation} failed: ${message}`);
     }
   }
 
@@ -715,10 +725,19 @@ class GodotServer {
 
       this.logDebug(`Executing: ${this.godotPath} ${args.join(' ')}`);
 
-      const { stdout, stderr } = await execFileAsync(this.godotPath!, args);
+      const { stdout, stderr } = await execFileAsync(this.godotPath!, args, {
+        timeout: 60000,
+        killSignal: 'SIGKILL',
+      });
 
       return { stdout: stdout ?? '', stderr: stderr ?? '' };
     } catch (error: unknown) {
+      // A timeout kill still lands here with stdout/stderr attached (same
+      // shape as a normal exec failure), so check `killed` first or a slow
+      // headless op would silently be reported as if it had exited cleanly.
+      if (error instanceof Error && (error as any).killed) {
+        throw new Error(`Operation '${operation}' timed out after 60s and was killed`);
+      }
       // If execFileAsync throws, it still contains stdout/stderr
       if (error instanceof Error && 'stdout' in error && 'stderr' in error) {
         const execError = error as Error & { stdout: string; stderr: string };
@@ -899,6 +918,10 @@ class GodotServer {
               scene: {
                 type: 'string',
                 description: 'Optional: Specific scene to run',
+              },
+              debug: {
+                type: 'boolean',
+                description: 'Run with -d (debug flag). Default: false. A script error can then kill Godot',
               },
             },
             required: ['projectPath'],
@@ -3840,23 +3863,31 @@ class GodotServer {
       // Inject interaction server before launching
       this.injectInteractionServer(args.projectPath);
 
-      const cmdArgs = ['-d', '--path', args.projectPath];
+      // -d (GODOT_DEBUG_MODE) is opt-in only: under -d, any runtime OR
+      // compile script error (not just the documented null-deref case) can
+      // asynchronously drop the engine into a blocking stdin `debug>` REPL
+      // — including on eval calls whose own response already came back
+      // clean. Since stdin is 'ignore' below, that REPL hits EOF on its
+      // next read and the whole process dies, usually surfacing as an
+      // unrelated failure on the *next* command. Verified empirically
+      // (2026-08-09): with -d, both a GDScript compile error and `n.foo()`
+      // on a null reference killed the process within ~1s of the following
+      // command; without -d, the same errors print `SCRIPT ERROR:` to
+      // stderr (still caught by get_debug_output/game_get_errors) and the
+      // process survives, and `await get_tree().process_frame` inside eval
+      // works normally. Pass `debug: true` to opt back into -d for cases
+      // that genuinely need the Godot debugger.
+      const cmdArgs = args.debug ? ['-d', '--path', args.projectPath] : ['--path', args.projectPath];
       if (args.scene && validatePath(args.scene)) {
         this.logDebug(`Adding scene parameter: ${args.scene}`);
         cmdArgs.push(args.scene);
       }
 
       this.logDebug(`Running Godot project: ${args.projectPath}`);
-      // stdin is explicitly 'ignore' (not 'pipe'): the project always runs
-      // with `-d` (GODOT_DEBUG_MODE) so we keep stderr capture for
-      // get_debug_output/game_get_errors, but a runtime error can drop the
-      // engine's script debugger into a blocking `debug>` REPL that reads
-      // from stdin. If stdin were an open pipe, that REPL would sit waiting
-      // for input we never send, and — depending on platform/engine build —
-      // can contribute to wedging later interaction. Giving the child no
-      // stdin at all means that prompt has nothing to block on from our
-      // side; the TCP-based game_eval TIMEOUT handling (see gameCommand)
-      // still detects and reports the stuck-debugger state to the caller.
+      // stdin stays 'ignore' even in the debug:true case: if a debug>
+      // prompt is hit, giving the child no stdin means that prompt has
+      // nothing to block on from our side, and the TCP-based TIMEOUT
+      // handling (see gameCommand) still detects and reports it.
       const process = spawn(this.godotPath!, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
       const output: string[] = [];
       const errors: string[] = [];
@@ -3885,6 +3916,7 @@ class GodotServer {
           this.gameConnection.projectPath = null;
         }
         if (this.activeProcess && this.activeProcess.process === process) {
+          this.lastExit = { output, errors, code };
           this.activeProcess = null;
         }
       });
@@ -3897,6 +3929,7 @@ class GodotServer {
       });
 
       this.activeProcess = { process, output, errors };
+      this.lastExit = null;
 
       // Start async TCP connection to the interaction server (fire-and-forget)
       this.connectToGame(args.projectPath).catch(err => {
@@ -3924,6 +3957,25 @@ class GodotServer {
    */
   private async handleGetDebugOutput() {
     if (!this.activeProcess) {
+      if (this.lastExit) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  processExited: true,
+                  exitCode: this.lastExit.code,
+                  output: this.lastExit.output,
+                  errors: this.lastExit.errors,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
       return createStructuredError(
         'NOT_RUNNING',
         'No active Godot process.'
