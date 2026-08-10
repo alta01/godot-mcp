@@ -1511,6 +1511,60 @@ class GodotServer {
             required: [],
           },
         },
+        {
+          name: 'game_measure',
+          description: 'Sample before/after metrics over N physics frames in one round trip',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              physicsFrames: {
+                type: 'number',
+                description: 'Physics frames to wait between samples. Default: 30',
+              },
+              exprBefore: {
+                type: 'string',
+                description: 'Optional: GDScript expression/code evaluated before the wait',
+              },
+              exprAfter: {
+                type: 'string',
+                description: 'Optional: GDScript expression/code evaluated after the wait',
+              },
+              timeScale: {
+                type: 'number',
+                description: 'Optional: Engine.time_scale during the window, restored after',
+              },
+              metrics: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional: Performance monitors to sample. Default: fps/frame_time/etc',
+              },
+            },
+            required: [],
+          },
+        },
+        {
+          name: 'game_await',
+          description: 'Poll a boolean condition every frame until true or timeout, in-engine',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              condition: {
+                type: 'string',
+                description: 'GDScript expression polled each frame, e.g. "Engine.time_scale == 1.0"',
+              },
+              timeoutMs: {
+                type: 'number',
+                description: 'Max time to poll, capped at 30000. Default: 10000',
+              },
+              poll: {
+                type: 'string',
+                enum: ['frame', 'physics'],
+                description: 'Poll on render or physics frames. Default: frame',
+              },
+            },
+            required: ['condition'],
+          },
+        },
 {
           name: 'read_scene',
           description: 'Read scene file as JSON node tree (headless)',
@@ -3552,6 +3606,10 @@ class GodotServer {
           return await this.handleGamePerformance();
         case 'game_wait':
           return await this.handleGameWait(request.params.arguments);
+        case 'game_measure':
+          return await this.handleGameMeasure(request.params.arguments);
+        case 'game_await':
+          return await this.handleGameAwait(request.params.arguments);
         // Headless scene tools
         case 'read_scene':
           return await this.handleReadScene(request.params.arguments);
@@ -4996,6 +5054,40 @@ class GodotServer {
 
   private async handleGameWait(args: any) {
     return this.gameCommand('wait', args, a => ({ frames: a.frames || 1, frame_type: a.frameType || 'render' }), 30000);
+  }
+
+  private async handleGameMeasure(args: any) {
+    args = normalizeParameters(args || {});
+    // 60s worth of physics frames at 60Hz; keeps the bridge's single _busy
+    // slot bounded well under BUSY_TIMEOUT (120s) even at time_scale 1.0.
+    const physicsFrames = Math.min(Math.max(args.physicsFrames ?? 30, 1), 3600);
+    return this.gameCommand(
+      'measure',
+      args,
+      a => ({
+        physics_frames: physicsFrames,
+        expr_before: a.exprBefore || '',
+        expr_after: a.exprAfter || '',
+        ...(a.timeScale !== undefined ? { time_scale: a.timeScale } : {}),
+        metrics: Array.isArray(a.metrics) ? a.metrics : [],
+      }),
+      75000
+    );
+  }
+
+  private async handleGameAwait(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.condition) return createErrorResponse('condition is required.');
+    // Matches the bridge's own clamp (_cmd_await_condition) so the socket
+    // timeout we set here always exceeds however long the bridge can
+    // actually spend polling.
+    const timeoutMs = Math.min(Math.max(args.timeoutMs ?? 10000, 1), 30000);
+    return this.gameCommand(
+      'await_condition',
+      args,
+      a => ({ condition: a.condition, timeout_ms: timeoutMs, poll: a.poll || 'frame' }),
+      timeoutMs + 5000
+    );
   }
 
 

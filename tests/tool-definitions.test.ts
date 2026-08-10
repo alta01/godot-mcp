@@ -64,6 +64,8 @@ const ALL_TOOL_NAMES = [
   'game_visual_shader', 'game_terrain', 'game_video', 'manage_ci_pipeline', 'manage_docker_export',
   // Phase 3: batched read-only probe
   'game_probe',
+  // Phase 4: in-engine measurement + poll-until
+  'game_measure', 'game_await',
 ];
 
 let sourceCode: string;
@@ -73,8 +75,8 @@ beforeAll(() => {
 });
 
 describe('Tool definitions', () => {
-  it('defines exactly 158 tools', () => {
-    expect(ALL_TOOL_NAMES).toHaveLength(158);
+  it('defines exactly 160 tools', () => {
+    expect(ALL_TOOL_NAMES).toHaveLength(160);
   });
 
   it('all tool names are unique', () => {

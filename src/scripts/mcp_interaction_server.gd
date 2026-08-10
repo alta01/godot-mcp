@@ -124,6 +124,10 @@ func _handle_command(json_str: String) -> void:
 			await _cmd_eval(params)
 		"wait":
 			await _cmd_wait(params)
+		"measure":
+			await _cmd_measure(params)
+		"await_condition":
+			await _cmd_await_condition(params)
 		# Sync commands
 		"hello":
 			_cmd_hello()
@@ -722,6 +726,18 @@ func _cmd_eval(params: Dictionary) -> void:
 		_send_response({"error": "No code provided"})
 		return
 
+	var outcome: Dictionary = await _eval_expr(code)
+	if not outcome.get("success", false):
+		_send_response({"error": outcome.get("error", "eval failed")})
+		return
+	_send_response({"success": true, "result": _variant_to_json(outcome.get("value"))})
+
+
+# Shared eval core: compiles `code` as a coroutine body, runs it, and returns
+# {success, value} or {success: false, error}. Factored out of _cmd_eval so
+# game_measure's expr_before/expr_after can reuse the exact same compile/run
+# path (and error message shape) without duplicating it.
+func _eval_expr(code: String) -> Dictionary:
 	# Wrap user code in a function so we can capture the return value
 	var script_source: String = """extends Node
 
@@ -738,8 +754,7 @@ func _run():
 	script.source_code = script_source
 	var err: int = script.reload()
 	if err != OK:
-		_send_response({"error": "Failed to compile GDScript (error %d). Check syntax." % err})
-		return
+		return {"success": false, "error": "Failed to compile GDScript (error %d). Check syntax." % err}
 
 	var temp_node: Node = Node.new()
 	temp_node.set_script(script)
@@ -752,7 +767,7 @@ func _run():
 		result = await temp_node.execute()
 
 	temp_node.queue_free()
-	_send_response({"success": true, "result": _variant_to_json(result)})
+	return {"success": true, "value": result}
 
 
 func _indent_code(code: String) -> String:
@@ -1038,6 +1053,159 @@ func _cmd_wait(params: Dictionary) -> void:
 		else:
 			await get_tree().process_frame
 	_send_response({"success": true, "waited_frames": frames, "frame_type": "physics" if use_physics else "render"})
+
+
+# --- Measure: before/after over N physics frames, in one round trip ---
+# Solves the round-trip-latency blind spot: at ~200-270 physics frames per
+# MCP call, a caller sampling before/after in two separate calls is really
+# measuring "however long the round trip took", not the window it asked for.
+func _cmd_measure(params: Dictionary) -> void:
+	var physics_frames: int = clampi(int(params.get("physics_frames", 30)), 1, 3600)
+	var expr_before: String = str(params.get("expr_before", ""))
+	var expr_after: String = str(params.get("expr_after", ""))
+	var requested_time_scale: Variant = params.get("time_scale", null)
+	var metrics: Array = params.get("metrics", [])
+	if metrics.is_empty():
+		metrics = ["fps", "frame_time", "physics_frame_time", "memory_static", "object_count"]
+
+	var original_time_scale: float = Engine.time_scale
+	if requested_time_scale != null:
+		Engine.time_scale = float(requested_time_scale)
+
+	var before_value: Variant = null
+	if expr_before != "":
+		var before_outcome: Dictionary = await _eval_expr(expr_before)
+		if not before_outcome.get("success", false):
+			if requested_time_scale != null:
+				Engine.time_scale = original_time_scale
+			_send_response({"error": before_outcome.get("error", "expr_before failed")})
+			return
+		before_value = before_outcome.get("value")
+
+	# Performance's first sample right after a time_scale change or scene
+	# transition is frequently poisoned (it reflects timing from before the
+	# change took effect) - one throwaway physics_frame await lets it settle
+	# before the real "before" sample is taken.
+	await get_tree().physics_frame
+	var metrics_before: Dictionary = _sample_metrics(metrics)
+
+	for i in physics_frames:
+		await get_tree().physics_frame
+
+	var metrics_after: Dictionary = _sample_metrics(metrics)
+
+	var after_value: Variant = null
+	if expr_after != "":
+		var after_outcome: Dictionary = await _eval_expr(expr_after)
+		if not after_outcome.get("success", false):
+			if requested_time_scale != null:
+				Engine.time_scale = original_time_scale
+			_send_response({"error": after_outcome.get("error", "expr_after failed")})
+			return
+		after_value = after_outcome.get("value")
+
+	if requested_time_scale != null:
+		Engine.time_scale = original_time_scale
+
+	var deltas: Dictionary = {}
+	for key in metrics_before:
+		deltas[key] = metrics_after[key] - metrics_before[key]
+
+	_send_response({
+		"success": true,
+		"physics_frames": physics_frames,
+		"before": _variant_to_json(before_value),
+		"after": _variant_to_json(after_value),
+		"metrics_before": metrics_before,
+		"metrics_after": metrics_after,
+		"metrics_delta": deltas,
+	})
+
+
+func _sample_metrics(names: Array) -> Dictionary:
+	var monitor_map: Dictionary = {
+		"fps": Performance.TIME_FPS,
+		"frame_time": Performance.TIME_PROCESS,
+		"physics_frame_time": Performance.TIME_PHYSICS_PROCESS,
+		"memory_static": Performance.MEMORY_STATIC,
+		"memory_static_max": Performance.MEMORY_STATIC_MAX,
+		"object_count": Performance.OBJECT_COUNT,
+		"object_node_count": Performance.OBJECT_NODE_COUNT,
+		"object_orphan_node_count": Performance.OBJECT_ORPHAN_NODE_COUNT,
+		"render_total_objects": Performance.RENDER_TOTAL_OBJECTS_IN_FRAME,
+		"render_total_draw_calls": Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME,
+	}
+	var out: Dictionary = {}
+	for name in names:
+		var key: String = str(name)
+		if monitor_map.has(key):
+			out[key] = Performance.get_monitor(monitor_map[key])
+	return out
+
+
+# --- Await: poll a boolean condition every frame until truthy or timeout ---
+# Replaces game_wait-based polling loops (N calls, each paying the full
+# round-trip cost) with one call that polls in-engine and returns as soon as
+# the condition is true. `condition` is a single expression (not a full
+# code block like eval's `code`) evaluated synchronously every frame - it
+# must not itself await, or the per-frame poll stops being cheap.
+func _cmd_await_condition(params: Dictionary) -> void:
+	var condition: String = str(params.get("condition", ""))
+	if condition.is_empty():
+		_send_response({"error": "condition is required"})
+		return
+
+	var timeout_ms: int = clampi(int(params.get("timeout_ms", 10000)), 1, 30000)
+	var poll: String = str(params.get("poll", "frame")).to_lower()
+	var use_physics: bool = poll == "physics"
+
+	var script_source: String = """extends Node
+
+func execute():
+	return (%s)
+""" % [condition]
+
+	var script: GDScript = GDScript.new()
+	script.source_code = script_source
+	var err: int = script.reload()
+	if err != OK:
+		_send_response({"error": "Failed to compile GDScript (error %d). Check syntax." % err})
+		return
+
+	var temp_node: Node = Node.new()
+	temp_node.set_script(script)
+	temp_node.process_mode = Node.PROCESS_MODE_ALWAYS
+	add_child(temp_node)
+
+	var start_ms: int = Time.get_ticks_msec()
+	var elapsed_frames: int = 0
+	var satisfied: bool = false
+	var value: Variant = null
+
+	while true:
+		value = temp_node.execute()
+		# GDScript's own truthy rules (matches `if value:`), not bool(value) -
+		# the latter throws on types like String/Array/null instead of just
+		# treating them as falsy/truthy.
+		satisfied = true if value else false
+		if satisfied:
+			break
+		if Time.get_ticks_msec() - start_ms >= timeout_ms:
+			break
+		if use_physics:
+			await get_tree().physics_frame
+		else:
+			await get_tree().process_frame
+		elapsed_frames += 1
+
+	temp_node.queue_free()
+	_send_response({
+		"success": true,
+		"satisfied": satisfied,
+		"elapsed_frames": elapsed_frames,
+		"elapsed_ms": Time.get_ticks_msec() - start_ms,
+		"value": _variant_to_json(value),
+	})
 
 
 # --- Helper: Convert Godot Variant to JSON-safe value ---

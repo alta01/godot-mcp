@@ -54,6 +54,8 @@ export const PROFILES: Record<string, string[]> = {
     'game_key_press',
     'game_gamepad',
     'game_probe',
+    'game_measure',
+    'game_await',
   ],
 };
 
