@@ -510,7 +510,10 @@ class GodotServer {
           });
         });
 
-        // Successfully connected
+        // Successfully connected. Verify we're actually talking to the
+        // process we just launched (not a stale/foreign instance already
+        // bound to the port) without blocking the caller on it.
+        this.verifyBridgeHandshake().catch(err => this.logDebug(`Bridge handshake failed: ${err?.message || err}`));
         return;
       } catch (err) {
         this.logDebug(`Connection attempt ${attempt}/${maxAttempts} failed, retrying in ${retryDelay}ms...`);
@@ -519,6 +522,27 @@ class GodotServer {
     }
 
     console.error(`[SERVER] Failed to connect to game interaction server after ${maxAttempts} attempts`);
+  }
+
+  /**
+   * Send the bridge a 'hello' and compare its reported pid against the
+   * process we launched. A mismatch means port 9090 is already held by a
+   * different (stale, or manually-run) Godot instance and commands are
+   * silently going to the wrong game.
+   */
+  private async verifyBridgeHandshake(): Promise<void> {
+    const response = await this.sendGameCommand('hello', {}, 5000);
+    const expectedPid = this.activeProcess?.process?.pid;
+    this.logDebug(
+      `Bridge handshake: version=${response?.bridge_version} pid=${response?.pid} project=${response?.project_name}`
+    );
+    if (response?.pid && expectedPid && response.pid !== expectedPid) {
+      console.error(
+        `[SERVER] WARNING: interaction server on port ${this.INTERACTION_PORT} reports pid ${response.pid}, ` +
+          `but the process this server launched has pid ${expectedPid}. Another Godot instance is likely ` +
+          `already listening on that port - game_* commands may be going to the wrong game.`
+      );
+    }
   }
 
   /**
@@ -622,7 +646,7 @@ class GodotServer {
     try {
       const response = await this.sendGameCommand(name, argsFn(args), timeoutMs);
       if (response.error) return createStructuredError(classifyGameError(response.error), `${name} failed: ${response.error}`);
-      return { content: [{ type: 'text', text: JSON.stringify(response, null, 2) }] };
+      return { content: [{ type: 'text', text: JSON.stringify(response) }] };
     } catch (error: any) {
       const message = error?.message || 'Unknown error';
       const timedOut = /timed out/i.test(message);
@@ -932,7 +956,16 @@ class GodotServer {
           description: 'Get the current debug output and errors',
           inputSchema: {
             type: 'object',
-            properties: {},
+            properties: {
+              since: {
+                type: 'number',
+                description: 'Optional: only return output/errors lines from this index onward',
+              },
+              tailChars: {
+                type: 'number',
+                description: 'Optional: cap combined text to the last N chars. Default: 4000. 0 = unlimited',
+              },
+            },
             required: [],
           },
         },
@@ -1249,7 +1282,20 @@ class GodotServer {
           description: 'Get scene tree structure of the running game',
           inputSchema: {
             type: 'object',
-            properties: {},
+            properties: {
+              root: {
+                type: 'string',
+                description: 'Optional: node path to start from. Default: "/root" (whole tree)',
+              },
+              maxDepth: {
+                type: 'number',
+                description: 'Optional: max depth to descend. Default: 5',
+              },
+              maxNodes: {
+                type: 'number',
+                description: 'Optional: max total nodes before truncating. Default: 500',
+              },
+            },
             required: [],
           },
         },
@@ -1341,6 +1387,11 @@ class GodotServer {
               nodePath: {
                 type: 'string',
                 description: 'Path to the node (e.g., "/root/Player")',
+              },
+              include: {
+                type: 'array',
+                items: { type: 'string', enum: ['properties', 'signals', 'methods', 'children'] },
+                description: 'Optional: which sections to include. Default: ["children"]',
               },
             },
             required: ['nodePath'],
@@ -3415,7 +3466,7 @@ class GodotServer {
         case 'run_project':
           return await this.handleRunProject(request.params.arguments);
         case 'get_debug_output':
-          return await this.handleGetDebugOutput();
+          return await this.handleGetDebugOutput(request.params.arguments);
         case 'stop_project':
           return await this.handleStopProject();
         case 'get_godot_version':
@@ -3449,7 +3500,7 @@ class GodotServer {
         case 'game_get_ui':
           return await this.handleGameGetUi();
         case 'game_get_scene_tree':
-          return await this.handleGameGetSceneTree();
+          return await this.handleGameGetSceneTree(request.params.arguments);
         // New runtime interaction tools
         case 'game_eval':
           return await this.handleGameEval(request.params.arguments);
@@ -3955,7 +4006,33 @@ class GodotServer {
   /**
    * Handle the get_debug_output tool
    */
-  private async handleGetDebugOutput() {
+  /**
+   * Cap debug output/error lines to the last `tailChars` characters (default
+   * 4000; 0 = unlimited), after an optional `since` index offset. Trims
+   * whole lines from the front rather than mid-line so the result stays
+   * readable.
+   */
+  private trimDebugLines(lines: string[], since?: number, tailChars?: number): string[] {
+    let result = since && since > 0 ? lines.slice(since) : lines;
+    const cap = tailChars === undefined ? 4000 : tailChars;
+    if (cap > 0) {
+      let total = 0;
+      let start = result.length;
+      for (let i = result.length - 1; i >= 0; i--) {
+        total += result[i].length + 1;
+        start = i;
+        if (total >= cap) break;
+      }
+      result = result.slice(start);
+    }
+    return result;
+  }
+
+  private async handleGetDebugOutput(args: any) {
+    args = normalizeParameters(args || {});
+    const since: number | undefined = typeof args.since === 'number' ? args.since : undefined;
+    const tailChars: number | undefined = typeof args.tailChars === 'number' ? args.tailChars : undefined;
+
     if (!this.activeProcess) {
       if (this.lastExit) {
         return {
@@ -3966,8 +4043,8 @@ class GodotServer {
                 {
                   processExited: true,
                   exitCode: this.lastExit.code,
-                  output: this.lastExit.output,
-                  errors: this.lastExit.errors,
+                  output: this.trimDebugLines(this.lastExit.output, since, tailChars),
+                  errors: this.trimDebugLines(this.lastExit.errors, since, tailChars),
                 },
                 null,
                 2
@@ -3988,8 +4065,8 @@ class GodotServer {
           type: 'text',
           text: JSON.stringify(
             {
-              output: this.activeProcess.output,
-              errors: this.activeProcess.errors,
+              output: this.trimDebugLines(this.activeProcess.output, since, tailChars),
+              errors: this.trimDebugLines(this.activeProcess.errors, since, tailChars),
             },
             null,
             2
@@ -4784,8 +4861,13 @@ class GodotServer {
     return this.gameCommand('get_ui_elements', {}, () => ({}));
   }
 
-  private async handleGameGetSceneTree() {
-    return this.gameCommand('get_scene_tree', {}, () => ({}));
+  private async handleGameGetSceneTree(args: any) {
+    args = normalizeParameters(args || {});
+    return this.gameCommand('get_scene_tree', args, a => ({
+      root: a.root || '',
+      max_depth: a.maxDepth ?? 5,
+      max_nodes: a.maxNodes ?? 500,
+    }));
   }
 
   private async handleGameEval(args: any) {
@@ -4819,7 +4901,10 @@ class GodotServer {
   private async handleGameGetNodeInfo(args: any) {
     args = normalizeParameters(args || {});
     if (!args.nodePath) return createErrorResponse('nodePath is required.');
-    return this.gameCommand('get_node_info', args, a => ({ node_path: a.nodePath }));
+    return this.gameCommand('get_node_info', args, a => ({
+      node_path: a.nodePath,
+      include: Array.isArray(a.include) ? a.include : ['children'],
+    }));
   }
 
   private async handleGameInstantiateScene(args: any) {

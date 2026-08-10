@@ -81,6 +81,8 @@ export const PARAMETER_MAPPINGS: Record<string, string> = {
   'animation_name': 'animationName',
   'loop_mode': 'loopMode',
   'max_depth': 'maxDepth',
+  'max_nodes': 'maxNodes',
+  'tail_chars': 'tailChars',
   'gravity_scale': 'gravityScale',
   'linear_velocity': 'linearVelocity',
   'angular_velocity': 'angularVelocity',

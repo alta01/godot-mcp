@@ -12,6 +12,10 @@ var _busy_since: float = 0.0
 var _current_id: Variant = null
 const PORT: int = 9090
 const BUSY_TIMEOUT: float = 120.0
+# Bumped whenever the wire protocol or a command's response shape changes, so
+# the TS server can detect a stale/mismatched bridge copy via the "hello"
+# command instead of silently misinterpreting responses.
+const BRIDGE_VERSION: String = "2026.08.1"
 var _key_map: Dictionary
 var _held_keys: Dictionary = {}
 
@@ -121,12 +125,14 @@ func _handle_command(json_str: String) -> void:
 		"wait":
 			await _cmd_wait(params)
 		# Sync commands
+		"hello":
+			_cmd_hello()
 		"mouse_move":
 			_cmd_mouse_move(params)
 		"get_ui_elements":
 			_cmd_get_ui_elements()
 		"get_scene_tree":
-			_cmd_get_scene_tree()
+			_cmd_get_scene_tree(params)
 		"get_property":
 			_cmd_get_property(params)
 		"set_property":
@@ -550,19 +556,53 @@ func _collect_ui_elements(node: Node, elements: Array) -> void:
 
 
 # --- Get Scene Tree ---
-func _cmd_get_scene_tree() -> void:
-	var tree: Dictionary = _build_tree_node(get_tree().root)
-	_send_response({"success": true, "tree": tree})
+func _cmd_hello() -> void:
+	_send_response({
+		"success": true,
+		"bridge_version": BRIDGE_VERSION,
+		"pid": OS.get_process_id(),
+		"project_name": ProjectSettings.get_setting("application/config/name", ""),
+	})
 
 
-func _build_tree_node(node: Node) -> Dictionary:
+func _cmd_get_scene_tree(params: Dictionary) -> void:
+	var root_path: String = params.get("root", "")
+	var max_depth: int = int(params.get("max_depth", 5))
+	var max_nodes: int = int(params.get("max_nodes", 500))
+
+	var root_node: Node = get_tree().root
+	if root_path != "":
+		root_node = get_tree().root.get_node_or_null(root_path)
+		if root_node == null:
+			_send_response({"error": "Node not found: %s" % root_path})
+			return
+
+	# GDScript has no by-reference primitives, so the running node count and
+	# truncation flag are boxed in single-element Arrays and mutated in place
+	# across the recursive calls.
+	var node_count: Array = [0]
+	var truncated: Array = [false]
+	var tree: Dictionary = _build_tree_node(root_node, 0, max_depth, max_nodes, node_count, truncated)
+	_send_response({"success": true, "tree": tree, "truncated": truncated[0], "node_count": node_count[0]})
+
+
+func _build_tree_node(node: Node, depth: int, max_depth: int, max_nodes: int, node_count: Array, truncated: Array) -> Dictionary:
+	node_count[0] += 1
 	var info: Dictionary = {
 		"name": node.name,
 		"type": node.get_class(),
 	}
+	if depth >= max_depth:
+		if node.get_child_count() > 0:
+			info["children_truncated"] = true
+			truncated[0] = true
+		return info
 	var children_arr: Array = []
 	for child in node.get_children():
-		children_arr.append(_build_tree_node(child))
+		if node_count[0] >= max_nodes:
+			truncated[0] = true
+			break
+		children_arr.append(_build_tree_node(child, depth + 1, max_depth, max_nodes, node_count, truncated))
 	if children_arr.size() > 0:
 		info["children"] = children_arr
 	return info
@@ -785,45 +825,57 @@ func _cmd_get_node_info(params: Dictionary) -> void:
 		_send_response({"error": "Node not found: %s" % node_path})
 		return
 
-	var properties: Array = []
-	for prop in node.get_property_list():
-		var prop_dict: Dictionary = prop
-		if prop_dict.get("usage", 0) & PROPERTY_USAGE_EDITOR:
-			properties.append({
-				"name": prop_dict.get("name", ""),
-				"type": prop_dict.get("type", 0),
-				"value": _variant_to_json(node.get(prop_dict.get("name", "")))
-			})
+	# Default to just the cheap parts (basics + children); properties/signals/
+	# methods are opt-in via include, since those are the bulk of a full dump.
+	var include: Variant = params.get("include", ["children"])
+	if typeof(include) != TYPE_ARRAY:
+		include = ["children"]
 
-	var signals: Array = []
-	for sig in node.get_signal_list():
-		var sig_dict: Dictionary = sig
-		signals.append(sig_dict.get("name", ""))
-
-	var methods: Array = []
-	for m in node.get_method_list():
-		var m_dict: Dictionary = m
-		if not str(m_dict.get("name", "")).begins_with("_"):
-			methods.append(m_dict.get("name", ""))
-
-	var children: Array = []
-	for child in node.get_children():
-		children.append({
-			"name": child.name,
-			"type": child.get_class(),
-			"path": str(child.get_path())
-		})
-
-	_send_response({
+	var result: Dictionary = {
 		"success": true,
 		"class": node.get_class(),
 		"name": node.name,
 		"path": str(node.get_path()),
-		"properties": properties,
-		"signals": signals,
-		"methods": methods,
-		"children": children
-	})
+	}
+
+	if include.has("properties"):
+		var properties: Array = []
+		for prop in node.get_property_list():
+			var prop_dict: Dictionary = prop
+			if prop_dict.get("usage", 0) & PROPERTY_USAGE_EDITOR:
+				properties.append({
+					"name": prop_dict.get("name", ""),
+					"type": prop_dict.get("type", 0),
+					"value": _variant_to_json(node.get(prop_dict.get("name", "")))
+				})
+		result["properties"] = properties
+
+	if include.has("signals"):
+		var signals: Array = []
+		for sig in node.get_signal_list():
+			var sig_dict: Dictionary = sig
+			signals.append(sig_dict.get("name", ""))
+		result["signals"] = signals
+
+	if include.has("methods"):
+		var methods: Array = []
+		for m in node.get_method_list():
+			var m_dict: Dictionary = m
+			if not str(m_dict.get("name", "")).begins_with("_"):
+				methods.append(m_dict.get("name", ""))
+		result["methods"] = methods
+
+	if include.has("children"):
+		var children: Array = []
+		for child in node.get_children():
+			children.append({
+				"name": child.name,
+				"type": child.get_class(),
+				"path": str(child.get_path())
+			})
+		result["children"] = children
+
+	_send_response(result)
 
 
 # --- Instantiate Scene ---
