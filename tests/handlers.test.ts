@@ -1935,8 +1935,8 @@ describe('Tool dispatch switch statement', () => {
   it('every case returns await this.handle*', () => {
     const caseRegex = /case '(\w+)':\s*\n\s*return await this\.handle/g;
     const matches = [...sourceCode.matchAll(caseRegex)];
-    // Should match all 160 tools
-    expect(matches.length).toBe(160);
+    // Should match all 161 tools
+    expect(matches.length).toBe(161);
   });
 
   it('no case falls through without return', () => {

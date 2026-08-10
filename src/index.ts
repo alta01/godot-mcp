@@ -128,7 +128,11 @@ class GodotServer {
   private nextRequestId: number = 1;
   private lastErrorIndex: number = 0;
   private lastLogIndex: number = 0;
-  private readonly INTERACTION_PORT = 9090;
+  // Mirrors the bridge's own GODOT_MCP_PORT fallback so two servers on the
+  // same machine (e.g. an editor-run instance and an MCP-driven one) can
+  // each run their own project on a distinct port instead of colliding on
+  // 9090.
+  private readonly INTERACTION_PORT = parseInt(process.env.GODOT_MCP_PORT || '9090', 10) || 9090;
   private readonly AUTOLOAD_NAME = 'McpInteractionServer';
 
   constructor(config?: GodotServerConfig) {
@@ -947,6 +951,11 @@ class GodotServer {
                 type: 'boolean',
                 description: 'Run with -d (debug flag). Default: false. A script error can then kill Godot',
               },
+              userArgs: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional: args appended after "--", readable via OS.get_cmdline_user_args()',
+              },
             },
             required: ['projectPath'],
           },
@@ -1241,6 +1250,36 @@ class GodotServer {
               pressed: {
                 type: 'boolean',
                 description: 'Press (true) or release (false). Default: true (auto-release)',
+              },
+            },
+            required: [],
+          },
+        },
+        {
+          name: 'game_press_and_observe',
+          description: 'Dispatch a real key/action press and sample an expr every frame across it',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              key: {
+                type: 'string',
+                description: 'Key name, e.g. "W". Provide exactly one of key/action',
+              },
+              action: {
+                type: 'string',
+                description: 'Godot input action name, e.g. "ui_accept"',
+              },
+              holdFrames: {
+                type: 'number',
+                description: 'Frames to hold before releasing. Default: 1',
+              },
+              observeFrames: {
+                type: 'number',
+                description: 'Total frames to sample, spanning press+release. Default: 10',
+              },
+              observe: {
+                type: 'string',
+                description: 'GDScript expr sampled each frame, e.g. Input.is_action_just_pressed("x")',
               },
             },
             required: [],
@@ -3575,6 +3614,8 @@ class GodotServer {
           return await this.handleGameClick(request.params.arguments);
         case 'game_key_press':
           return await this.handleGameKeyPress(request.params.arguments);
+        case 'game_press_and_observe':
+          return await this.handleGamePressAndObserve(request.params.arguments);
         case 'game_mouse_move':
           return await this.handleGameMouseMove(request.params.arguments);
         case 'game_get_ui':
@@ -4018,6 +4059,12 @@ class GodotServer {
       if (args.scene && validatePath(args.scene)) {
         this.logDebug(`Adding scene parameter: ${args.scene}`);
         cmdArgs.push(args.scene);
+      }
+      if (Array.isArray(args.userArgs) && args.userArgs.length > 0) {
+        // Everything after `--` is left alone by Godot's own arg parser and
+        // reaches OS.get_cmdline_user_args() - e.g. an --mcp-driven flag a
+        // project's own save/state code can check for.
+        cmdArgs.push('--', ...args.userArgs.map((a: any) => String(a)));
       }
 
       this.logDebug(`Running Godot project: ${args.projectPath}`);
@@ -4956,6 +5003,27 @@ class GodotServer {
     if (args.action) params.action = args.action;
     if (args.pressed !== undefined) params.pressed = args.pressed;
     return this.gameCommand('key_press', args, () => params);
+  }
+
+  private async handleGamePressAndObserve(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.key && !args.action) return createErrorResponse('Must provide either "key" or "action" parameter.');
+    if (args.key && args.action) return createStructuredError('BAD_ARGS', 'Provide exactly one of "key" or "action", not both.');
+    // observeFrames physical frames at ~16.6ms each, plus compile/dispatch
+    // overhead; generous but still well under the bridge's 120s busy cap.
+    const observeFrames = Math.min(Math.max(args.observeFrames ?? 10, 1), 120);
+    return this.gameCommand(
+      'press_and_observe',
+      args,
+      a => ({
+        ...(a.key ? { key: a.key } : {}),
+        ...(a.action ? { action: a.action } : {}),
+        hold_frames: a.holdFrames ?? 1,
+        observe_frames: observeFrames,
+        observe: a.observe || '',
+      }),
+      30000
+    );
   }
 
   private async handleGameMouseMove(args: any) {

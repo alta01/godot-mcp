@@ -66,6 +66,8 @@ const ALL_TOOL_NAMES = [
   'game_probe',
   // Phase 4: in-engine measurement + poll-until
   'game_measure', 'game_await',
+  // Phase 5: input observation over the press/release edge
+  'game_press_and_observe',
 ];
 
 let sourceCode: string;
@@ -75,8 +77,8 @@ beforeAll(() => {
 });
 
 describe('Tool definitions', () => {
-  it('defines exactly 160 tools', () => {
-    expect(ALL_TOOL_NAMES).toHaveLength(160);
+  it('defines exactly 161 tools', () => {
+    expect(ALL_TOOL_NAMES).toHaveLength(161);
   });
 
   it('all tool names are unique', () => {

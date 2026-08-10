@@ -10,7 +10,10 @@ var _buffer: String = ""
 var _busy: bool = false
 var _busy_since: float = 0.0
 var _current_id: Variant = null
-const PORT: int = 9090
+# Not a const: read from GODOT_MCP_PORT at _ready() so two instances on one
+# machine (e.g. an editor-run project and an MCP-driven one) can each bind a
+# distinct port instead of colliding on 9090.
+var PORT: int = 9090
 const BUSY_TIMEOUT: float = 120.0
 # Bumped whenever the wire protocol or a command's response shape changes, so
 # the TS server can detect a stale/mismatched bridge copy via the "hello"
@@ -22,6 +25,9 @@ var _held_keys: Dictionary = {}
 func _ready() -> void:
 	# Ensure MCP server keeps processing even when game is paused
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	var port_env: String = OS.get_environment("GODOT_MCP_PORT")
+	if port_env != "" and port_env.is_valid_int():
+		PORT = int(port_env)
 	_init_key_map()
 	_server = TCPServer.new()
 	var err: int = _server.listen(PORT, "127.0.0.1")
@@ -120,6 +126,8 @@ func _handle_command(json_str: String) -> void:
 			await _cmd_click(params)
 		"key_press":
 			await _cmd_key_press(params)
+		"press_and_observe":
+			await _cmd_press_and_observe(params)
 		"eval":
 			await _cmd_eval(params)
 		"wait":
@@ -528,6 +536,109 @@ func _make_action_event(template: InputEvent, is_pressed: bool) -> InputEvent:
 		(evt as InputEventJoypadButton).pressed = is_pressed
 		(evt as InputEventJoypadButton).pressure = 1.0 if is_pressed else 0.0
 	return evt
+
+
+func _key_event(key: String, pressed: bool) -> InputEventKey:
+	var event: InputEventKey = InputEventKey.new()
+	var keycode: int = _string_to_keycode(key)
+	event.keycode = keycode as Key
+	event.physical_keycode = keycode as Key
+	event.pressed = pressed
+	return event
+
+
+# --- Press and Observe: dispatch a real input event, sample an expression
+# every frame across the press/release edges ---
+# Round-trip latency (~200-270 frames/call) makes a just_pressed edge
+# invisible to a caller polling with separate game_eval calls - by the time
+# the next call runs, the one-frame-only just_pressed flag is long gone.
+# This drives the press/release and samples `observe` in the same in-engine
+# loop, so the whole edge is captured in one call.
+func _cmd_press_and_observe(params: Dictionary) -> void:
+	var action: String = params.get("action", "")
+	var key: String = params.get("key", "")
+	if action.is_empty() and key.is_empty():
+		_send_response({"error": "Must provide 'key' or 'action' parameter"})
+		return
+	if not action.is_empty() and not key.is_empty():
+		_send_response({"error": "Provide exactly one of 'key' or 'action', not both"})
+		return
+	if key.length() > 0 and _string_to_keycode(key) == KEY_NONE:
+		_send_response({"error": "Unknown key: %s" % key})
+		return
+
+	var hold_frames: int = clampi(int(params.get("hold_frames", 1)), 1, 60)
+	var observe_frames: int = clampi(int(params.get("observe_frames", 10)), hold_frames + 1, 120)
+	var observe_expr: String = str(params.get("observe", ""))
+
+	var observer_node: Node = null
+	if observe_expr != "":
+		var script_source: String = """extends Node
+
+func execute():
+	return (%s)
+""" % [observe_expr]
+		var observer_script: GDScript = GDScript.new()
+		observer_script.source_code = script_source
+		var err: int = observer_script.reload()
+		if err != OK:
+			_send_response({"error": "Failed to compile GDScript (error %d). Check syntax." % err})
+			return
+		observer_node = Node.new()
+		observer_node.set_script(observer_script)
+		observer_node.process_mode = Node.PROCESS_MODE_ALWAYS
+		add_child(observer_node)
+
+	# Resolve the same real InputEvent path _cmd_key_press uses for actions,
+	# so this observes exactly what a real press dispatch produces - not the
+	# polled Input.action_press() state that _unhandled_input never sees.
+	var bound_event: InputEvent = null
+	if not action.is_empty():
+		for evt in InputMap.action_get_events(action):
+			if evt is InputEventKey or evt is InputEventJoypadButton:
+				bound_event = evt
+				break
+
+	var series: Array = []
+	var press_frame_index: int = -1
+	var release_frame_index: int = -1
+
+	for frame_i in observe_frames:
+		if frame_i == 0:
+			if not action.is_empty():
+				if bound_event != null:
+					Input.parse_input_event(_make_action_event(bound_event, true))
+				else:
+					Input.action_press(action)
+			else:
+				Input.parse_input_event(_key_event(key, true))
+			press_frame_index = frame_i
+		elif frame_i == hold_frames:
+			if not action.is_empty():
+				if bound_event != null:
+					Input.parse_input_event(_make_action_event(bound_event, false))
+				else:
+					Input.action_release(action)
+			else:
+				Input.parse_input_event(_key_event(key, false))
+			release_frame_index = frame_i
+
+		var sample: Variant = null
+		if observer_node != null:
+			sample = observer_node.execute()
+		series.append(_variant_to_json(sample))
+
+		await get_tree().process_frame
+
+	if observer_node != null:
+		observer_node.queue_free()
+
+	_send_response({
+		"success": true,
+		"press_frame_index": press_frame_index,
+		"release_frame_index": release_frame_index,
+		"series": series,
+	})
 
 
 # --- Mouse Move ---

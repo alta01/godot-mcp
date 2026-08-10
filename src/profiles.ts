@@ -56,6 +56,7 @@ export const PROFILES: Record<string, string[]> = {
     'game_probe',
     'game_measure',
     'game_await',
+    'game_press_and_observe',
   ],
 };
 

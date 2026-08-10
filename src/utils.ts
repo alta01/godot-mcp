@@ -87,6 +87,8 @@ export const PARAMETER_MAPPINGS: Record<string, string> = {
   'expr_before': 'exprBefore',
   'expr_after': 'exprAfter',
   'timeout_ms': 'timeoutMs',
+  'hold_frames': 'holdFrames',
+  'observe_frames': 'observeFrames',
   'gravity_scale': 'gravityScale',
   'linear_velocity': 'linearVelocity',
   'angular_velocity': 'angularVelocity',
