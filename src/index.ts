@@ -1186,13 +1186,17 @@ class GodotServer {
         },
         {
           name: 'game_screenshot',
-          description: 'Screenshot the running game (returns base64 PNG)',
+          description: 'Screenshot the running game (base64 PNG, or write to disk via path)',
           inputSchema: {
             type: 'object',
             properties: {
               maxDimension: {
                 type: 'integer',
                 description: 'Downscale so the longest side <= this many px; 0/omitted = full size',
+              },
+              path: {
+                type: 'string',
+                description: 'Optional: write PNG to this path (res:// or absolute) instead of base64',
               },
             },
             required: [],
@@ -1297,6 +1301,28 @@ class GodotServer {
               },
             },
             required: [],
+          },
+        },
+        {
+          name: 'game_probe',
+          description: 'Call a batched read-only snapshot method on the project probe script',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              method: {
+                type: 'string',
+                description: 'Probe method name, e.g. "run", "world_state", "preflight"',
+              },
+              args: {
+                type: 'object',
+                description: 'Optional: arguments dictionary passed through to the probe method',
+              },
+              script: {
+                type: 'string',
+                description: 'Optional: probe script path. Default: "res://scripts/qa_probe.gd"',
+              },
+            },
+            required: ['method'],
           },
         },
 {
@@ -3501,6 +3527,8 @@ class GodotServer {
           return await this.handleGameGetUi();
         case 'game_get_scene_tree':
           return await this.handleGameGetSceneTree(request.params.arguments);
+        case 'game_probe':
+          return await this.handleGameProbe(request.params.arguments);
         // New runtime interaction tools
         case 'game_eval':
           return await this.handleGameEval(request.params.arguments);
@@ -4812,11 +4840,32 @@ class GodotServer {
 
     args = normalizeParameters(args || {});
     const maxDimension = args.maxDimension || 0;
+    const path: string | undefined = args.path || undefined;
+    if (path && !validatePath(path)) return createErrorResponse('Invalid path.');
 
     try {
-      const response = await this.sendGameCommand('screenshot', { max_dimension: maxDimension });
+      const response = await this.sendGameCommand('screenshot', {
+        max_dimension: maxDimension,
+        ...(path ? { path } : {}),
+      });
       if (response.error) {
-        return createErrorResponse(`Screenshot failed: ${response.error}`);
+        return createStructuredError(classifyGameError(response.error), `Screenshot failed: ${response.error}`);
+      }
+      if (path) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                path: response.path,
+                bytes: response.bytes,
+                md5: response.md5,
+                width: response.width,
+                height: response.height,
+              }),
+            },
+          ],
+        };
       }
       return {
         content: [
@@ -4867,6 +4916,16 @@ class GodotServer {
       root: a.root || '',
       max_depth: a.maxDepth ?? 5,
       max_nodes: a.maxNodes ?? 500,
+    }));
+  }
+
+  private async handleGameProbe(args: any) {
+    args = normalizeParameters(args || {});
+    if (!args.method) return createErrorResponse('method is required.');
+    return this.gameCommand('probe', args, a => ({
+      method: a.method,
+      args: a.args || {},
+      script: a.script || 'res://scripts/qa_probe.gd',
     }));
   }
 

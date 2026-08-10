@@ -133,6 +133,8 @@ func _handle_command(json_str: String) -> void:
 			_cmd_get_ui_elements()
 		"get_scene_tree":
 			_cmd_get_scene_tree(params)
+		"probe":
+			_cmd_probe(params)
 		"get_property":
 			_cmd_get_property(params)
 		"set_property":
@@ -391,6 +393,25 @@ func _cmd_screenshot(params: Dictionary) -> void:
 			var new_height: int = max(1, roundi(height * scale))
 			image.resize(new_width, new_height, Image.INTERPOLATE_LANCZOS)
 
+	# path: write to disk and return a reference (md5 + size) instead of a
+	# base64 payload, for callers that don't need the pixels back over MCP -
+	# e.g. game_probe's save_shot-style expect{} grading.
+	var path: String = str(params.get("path", ""))
+	if path != "":
+		var err: int = image.save_png(path)
+		if err != OK:
+			_send_response({"error": "Failed to save screenshot to %s (error %d)" % [path, err]})
+			return
+		_send_response({
+			"success": true,
+			"path": path,
+			"bytes": FileAccess.get_file_as_bytes(path).size(),
+			"md5": FileAccess.get_md5(path),
+			"width": image.get_width(),
+			"height": image.get_height()
+		})
+		return
+
 	var png_buffer: PackedByteArray = image.save_png_to_buffer()
 	var base64_str: String = Marshalls.raw_to_base64(png_buffer)
 	_send_response({
@@ -606,6 +627,55 @@ func _build_tree_node(node: Node, depth: int, max_depth: int, max_nodes: int, no
 	if children_arr.size() > 0:
 		info["children"] = children_arr
 	return info
+
+
+# --- Probe: delegate to a project-provided batched-snapshot script ---
+# Deliberately game-agnostic: this bridge is shared across projects, so it
+# only knows the calling convention (a static mcp_probe(tree, method, args)
+# entrypoint), never the project's own state shape. See the game repo's
+# scripts/qa_probe.gd for an example entrypoint and its dispatch table.
+func _cmd_probe(params: Dictionary) -> void:
+	var script_path: String = params.get("script", "res://scripts/qa_probe.gd")
+	var method: String = params.get("method", "")
+	var probe_args: Dictionary = params.get("args", {})
+
+	if method.is_empty():
+		_send_response({"error": "method is required"})
+		return
+
+	if not ResourceLoader.exists(script_path):
+		_send_response({"error": "Probe script not found: %s" % script_path})
+		return
+
+	var script: Script = load(script_path)
+	if script == null:
+		_send_response({"error": "Failed to load probe script: %s" % script_path})
+		return
+
+	var has_entrypoint: bool = false
+	for m in script.get_script_method_list():
+		if m.get("name", "") == "mcp_probe":
+			has_entrypoint = true
+			break
+	if not has_entrypoint:
+		_send_response({"error": "Invalid probe script (no mcp_probe(tree, method, args) entrypoint): %s" % script_path})
+		return
+
+	var result: Variant = script.call("mcp_probe", get_tree(), method, probe_args)
+	if typeof(result) != TYPE_DICTIONARY:
+		_send_response({"error": "mcp_probe() must return a Dictionary, got %s" % type_string(typeof(result))})
+		return
+
+	# Only a String "error" key is treated as a dispatch-level failure (this
+	# entrypoint's own convention) - a probe's own Dictionary may legitimately
+	# have an unrelated "error" field (e.g. save_shot()'s PNG save Error
+	# code), which must pass through untouched as part of a successful result.
+	var result_dict: Dictionary = result
+	if result_dict.has("error") and typeof(result_dict["error"]) == TYPE_STRING and not (result_dict["error"] as String).is_empty():
+		_send_response({"error": result_dict["error"]})
+		return
+
+	_send_response({"success": true, "result": _variant_to_json(result_dict)})
 
 
 # --- Key String to Keycode ---

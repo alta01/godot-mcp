@@ -53,6 +53,7 @@ export const PROFILES: Record<string, string[]> = {
     'game_find_nodes_by_class',
     'game_key_press',
     'game_gamepad',
+    'game_probe',
   ],
 };
 
