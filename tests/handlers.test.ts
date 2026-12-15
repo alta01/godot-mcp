@@ -1950,3 +1950,56 @@ describe('Tool dispatch switch statement', () => {
     expect(returnStatements.length).toBe(caseStatements.length);
   });
 });
+
+// ---------------------------------------------------------------------------
+// PR #5 review-fix regressions (source-structure checks; GodotServer is not
+// importable without starting the server)
+// ---------------------------------------------------------------------------
+describe('review-fix regressions', () => {
+  const bridge = () =>
+    readFileSync(join(__dirname, '..', 'src', 'scripts', 'mcp_interaction_server.gd'), 'utf8').replace(/\r\n/g, '\n');
+
+  it('a timeout only drops the connection when the engine is wedged, and destroys the socket', () => {
+    const block = sourceCode.substring(
+      sourceCode.indexOf('private async gameCommand('),
+      sourceCode.indexOf('private async headlessOp(')
+    );
+    expect(block).not.toMatch(/this\.gameConnection\.connected = false/);
+    expect(block).toContain('if (wedged) this.disconnectFromGame();');
+    // disconnectFromGame destroys the socket
+    const dc = sourceCode.substring(
+      sourceCode.indexOf('private disconnectFromGame('),
+      sourceCode.indexOf('private rejectAllPending(')
+    );
+    expect(dc).toContain('socket.destroy()');
+  });
+
+  it('game_measure rejects time_scale <= 0 and restores Engine.time_scale in one place', () => {
+    const gd = bridge();
+    const measure = gd.substring(gd.indexOf('func _cmd_measure('), gd.indexOf('func _sample_metrics('));
+    expect(measure).toContain('time_scale must be a number > 0');
+    expect(measure).toContain('MEASURE_MAX_WALL_MS');
+    const restores = measure.match(/Engine\.time_scale = original_time_scale/g) || [];
+    expect(restores.length).toBe(1);
+  });
+
+  it('injectInteractionServer refreshes the bridge when BRIDGE_VERSION differs', () => {
+    expect(sourceCode).toContain('readBridgeVersion(this.interactionScriptPath)');
+    expect(sourceCode).toContain('bundledVersion !== installedVersion');
+    expect(readFileSync(join(__dirname, '..', 'src', 'scripts', 'mcp_interaction_server.gd'), 'utf8')).toMatch(
+      /const BRIDGE_VERSION: String = "[^"]+"/
+    );
+  });
+
+  it('game_screenshot only accepts res://, user:// or GODOT_MCP_ALLOWED_DIRS paths', () => {
+    const fn = sourceCode.substring(
+      sourceCode.indexOf('function isAllowedScreenshotPath('),
+      sourceCode.indexOf('const execFileAsync')
+    );
+    expect(fn).toContain("startsWith('res://')");
+    expect(fn).toContain("startsWith('user://')");
+    expect(fn).toContain('ALLOWED_PROJECT_ROOTS.length === 0) return false');
+    const handler = sourceCode.substring(sourceCode.indexOf('private async handleGameScreenshot('));
+    expect(handler).toContain('isAllowedScreenshotPath(path)');
+  });
+});

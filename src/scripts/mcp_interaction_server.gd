@@ -18,7 +18,7 @@ const BUSY_TIMEOUT: float = 120.0
 # Bumped whenever the wire protocol or a command's response shape changes, so
 # the TS server can detect a stale/mismatched bridge copy via the "hello"
 # command instead of silently misinterpreting responses.
-const BRIDGE_VERSION: String = "2026.08.1"
+const BRIDGE_VERSION: String = "2026.08.2"
 var _key_map: Dictionary
 var _held_keys: Dictionary = {}
 
@@ -1179,18 +1179,40 @@ func _cmd_measure(params: Dictionary) -> void:
 	if metrics.is_empty():
 		metrics = ["fps", "frame_time", "physics_frame_time", "memory_static", "object_count"]
 
+	# A time_scale <= 0 (or NaN/non-numeric) freezes physics, so the frame
+	# loop below would never finish and the bridge would stay busy.
+	if requested_time_scale != null:
+		var ts_ok: bool = (requested_time_scale is float or requested_time_scale is int)
+		if not ts_ok or not (float(requested_time_scale) > 0.0):
+			_send_response({"error": "time_scale must be a number > 0"})
+			return
+
 	var original_time_scale: float = Engine.time_scale
 	if requested_time_scale != null:
 		Engine.time_scale = float(requested_time_scale)
+
+	# All exits go through _measure_run, so the time scale is restored in
+	# exactly one place below no matter how the run ends.
+	var result: Dictionary = await _measure_run(physics_frames, expr_before, expr_after, metrics)
+
+	if requested_time_scale != null:
+		Engine.time_scale = original_time_scale
+	_send_response(result)
+
+
+# Hard wall-clock ceiling for one measure call. Must stay below the MCP
+# server's socket timeout (75s) so a slow time_scale cannot wedge the bridge.
+const MEASURE_MAX_WALL_MS: int = 60000
+
+
+func _measure_run(physics_frames: int, expr_before: String, expr_after: String, metrics: Array) -> Dictionary:
+	var started_ms: int = Time.get_ticks_msec()
 
 	var before_value: Variant = null
 	if expr_before != "":
 		var before_outcome: Dictionary = await _eval_expr(expr_before)
 		if not before_outcome.get("success", false):
-			if requested_time_scale != null:
-				Engine.time_scale = original_time_scale
-			_send_response({"error": before_outcome.get("error", "expr_before failed")})
-			return
+			return {"error": before_outcome.get("error", "expr_before failed")}
 		before_value = before_outcome.get("value")
 
 	# Performance's first sample right after a time_scale change or scene
@@ -1200,8 +1222,12 @@ func _cmd_measure(params: Dictionary) -> void:
 	await get_tree().physics_frame
 	var metrics_before: Dictionary = _sample_metrics(metrics)
 
+	var frames_done: int = 0
 	for i in physics_frames:
+		if Time.get_ticks_msec() - started_ms > MEASURE_MAX_WALL_MS:
+			return {"error": "measure exceeded %d ms wall-clock after %d of %d physics frames (time_scale too low?)" % [MEASURE_MAX_WALL_MS, frames_done, physics_frames]}
 		await get_tree().physics_frame
+		frames_done += 1
 
 	var metrics_after: Dictionary = _sample_metrics(metrics)
 
@@ -1209,20 +1235,14 @@ func _cmd_measure(params: Dictionary) -> void:
 	if expr_after != "":
 		var after_outcome: Dictionary = await _eval_expr(expr_after)
 		if not after_outcome.get("success", false):
-			if requested_time_scale != null:
-				Engine.time_scale = original_time_scale
-			_send_response({"error": after_outcome.get("error", "expr_after failed")})
-			return
+			return {"error": after_outcome.get("error", "expr_after failed")}
 		after_value = after_outcome.get("value")
-
-	if requested_time_scale != null:
-		Engine.time_scale = original_time_scale
 
 	var deltas: Dictionary = {}
 	for key in metrics_before:
 		deltas[key] = metrics_after[key] - metrics_before[key]
 
-	_send_response({
+	return {
 		"success": true,
 		"physics_frames": physics_frames,
 		"before": _variant_to_json(before_value),
@@ -1230,7 +1250,7 @@ func _cmd_measure(params: Dictionary) -> void:
 		"metrics_before": metrics_before,
 		"metrics_after": metrics_after,
 		"metrics_delta": deltas,
-	})
+	}
 
 
 func _sample_metrics(names: Array) -> Dictionary:

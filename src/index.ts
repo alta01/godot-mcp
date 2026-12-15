@@ -63,6 +63,19 @@ function isPathWithinAllowedRoots(target: string): boolean {
   });
 }
 
+/**
+ * Screenshot output paths are written by the running game, so restrict them:
+ * Godot virtual paths (res:// or user://) or a real path under one of the
+ * GODOT_MCP_ALLOWED_DIRS roots. With no roots configured only res:// and
+ * user:// are accepted.
+ */
+function isAllowedScreenshotPath(path: string): boolean {
+  if (!path || path.includes('..')) return false;
+  if (path.startsWith('res://') || path.startsWith('user://')) return true;
+  if (ALLOWED_PROJECT_ROOTS.length === 0) return false;
+  return isAbsolute(path) && isPathWithinAllowedRoots(path);
+}
+
 const execFileAsync = promisify(execFile);
 
 // Derive __filename and __dirname in ESM
@@ -372,6 +385,15 @@ class GodotServer {
     return false;
   }
 
+  private readBridgeVersion(scriptPath: string): string | null {
+    try {
+      const m = /const\s+BRIDGE_VERSION\s*:\s*String\s*=\s*"([^"]*)"/.exec(readFileSync(scriptPath, 'utf8'));
+      return m ? m[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Inject the interaction server script into the Godot project
    */
@@ -386,7 +408,16 @@ class GodotServer {
         copyFileSync(this.interactionScriptPath, destScript);
         this.logDebug(`Autoload present but script missing; restored ${destScript}`);
       } else {
-        this.logDebug('Interaction server autoload and script already present; leaving project untouched');
+        // Refresh a stale bridge: compare BRIDGE_VERSION in the project copy
+        // against the bundled script and overwrite only when they differ.
+        const bundledVersion = this.readBridgeVersion(this.interactionScriptPath);
+        const installedVersion = this.readBridgeVersion(destScript);
+        if (bundledVersion !== installedVersion) {
+          copyFileSync(this.interactionScriptPath, destScript);
+          this.logDebug(`Refreshed interaction server script (${installedVersion ?? 'unversioned'} -> ${bundledVersion ?? 'unversioned'})`);
+        } else {
+          this.logDebug('Interaction server autoload and script already present and current; leaving project untouched');
+        }
       }
       return;
     }
@@ -659,11 +690,12 @@ class GodotServer {
         // dropped into a blocking stdin debug> REPL after a script error
         // (run_project's -d flag; see the comment there). Since stdin is
         // 'ignore', that REPL then kills the whole process on its next
-        // read, so mark the connection unhealthy now instead of letting
-        // every later call silently time out again.
+        // read. Only mark the connection unhealthy when that debugger
+        // prompt is actually visible; a merely slow command must not kill
+        // a healthy connection.
         const tail = (this.activeProcess?.output || []).slice(-20).join('\n');
         const wedged = /debug>/i.test(tail);
-        this.gameConnection.connected = false;
+        if (wedged) this.disconnectFromGame();
         return createStructuredError(
           'TIMEOUT',
           wedged
@@ -4124,7 +4156,7 @@ class GodotServer {
         content: [
           {
             type: 'text',
-            text: `Godot project started in debug mode. Use get_debug_output to see output. Game interaction server connecting on port ${this.INTERACTION_PORT}...`,
+            text: `Godot project started${args.debug ? ' with the Godot debugger (-d)' : ''}. Use get_debug_output to see output. Game interaction server connecting on port ${this.INTERACTION_PORT}...`,
           },
         ],
       };
@@ -4946,7 +4978,11 @@ class GodotServer {
     args = normalizeParameters(args || {});
     const maxDimension = args.maxDimension || 0;
     const path: string | undefined = args.path || undefined;
-    if (path && !validatePath(path)) return createErrorResponse('Invalid path.');
+    if (path && !isAllowedScreenshotPath(path)) {
+      return createErrorResponse(
+        'Invalid path. Screenshots may only be written to res:// or user:// paths, or to absolute paths under GODOT_MCP_ALLOWED_DIRS.'
+      );
+    }
 
     try {
       const response = await this.sendGameCommand('screenshot', {

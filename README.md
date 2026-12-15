@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **157 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **161 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,11 +16,15 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **157 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **161 tools** with the following major additions:
 
 ### New (unreleased)
-- **Tool profiles** - `GODOT_MCP_PROFILE`/`GODOT_MCP_TOOLS` trim the advertised/callable tool set (e.g. a 17-tool `dcproto` preset) to cut list_tools token cost for projects that only use a handful of tools.
+- **Tool profiles** - `GODOT_MCP_PROFILE`/`GODOT_MCP_TOOLS` trim the advertised/callable tool set (e.g. a 21-tool `dcproto` preset) to cut list_tools token cost for projects that only use a handful of tools.
 - **Structured errors** - game tool failures return machine-readable `{ code, message }` errors (`NOT_RUNNING`, `NOT_CONNECTED`, `TIMEOUT`, `EVAL_COMPILE`, `BAD_ARGS`, `TOOL_DISABLED`) instead of opaque strings.
+- **New runtime tools** - `game_probe` (batched read-only probe-script snapshot), `game_measure` (before/after metrics over N physics frames), `game_await` (in-engine condition polling) and `game_press_and_observe` (real key/action press with a per-frame sampled expression).
+- **`run_project` no longer passes `-d` by default** - the debugger flag made any script error able to drop the engine into a blocking `debug>` prompt and kill the process. Pass `debug: true` to opt back in.
+- **Bridge refresh** - the injected `mcp_interaction_server.gd` is overwritten when its `BRIDGE_VERSION` differs from the bundled copy.
+- **`game_screenshot` path restriction** - `path` must be `res://`, `user://`, or an absolute path under `GODOT_MCP_ALLOWED_DIRS`.
 - **`game_eval`/`game_screenshot`/`game_key_press` hardening** - safer handling of eval timeouts and key/action dispatch.
 
 ### New in 3.1
@@ -220,13 +224,13 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 157 Tools
+## All 161 Tools
 
 ### Project Management (7 tools)
 | Tool | Description |
 |------|-------------|
 | `launch_editor` | Launch Godot editor for a project |
-| `run_project` | Run a Godot project and capture output |
+| `run_project` | Run a Godot project and capture output. Runs without `-d` by default; pass `debug: true` to enable the Godot debugger (a script error can then drop the engine into a blocking `debug>` prompt) |
 | `stop_project` | Stop the running project |
 | `get_debug_output` | Get console output and errors |
 | `get_godot_version` | Get installed Godot version |
@@ -350,7 +354,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 | `manage_input_map` | Add, remove, or list input actions |
 | `manage_export_presets` | Create or modify export presets |
 
-### Advanced Runtime (24 tools)
+### Advanced Runtime (31 tools)
 | Tool | Description |
 |------|-------------|
 | `game_get_camera` | Get active camera position/rotation/zoom |
@@ -376,11 +380,20 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 | `game_ui_theme` | Apply theme overrides to a Control node |
 | `game_viewport` | Create or configure a SubViewport node |
 | `game_debug_draw` | Draw debug lines, spheres, or boxes in 3D |
+| `game_probe` | Call a batched read-only snapshot method on a project probe script (default `res://scripts/qa_probe.gd`) |
+| `game_measure` | Sample before/after metrics over N physics frames in one round trip; optional `timeScale` (must be > 0, restored afterwards) and a 60 s wall-clock cap |
+| `game_await` | Poll a boolean GDScript condition every frame (or physics frame) in-engine until true or `timeoutMs` (max 30000) |
+| `game_press_and_observe` | Dispatch a real key/action press (`holdFrames`) and sample an `observe` expression every frame for `observeFrames` frames |
+| `game_visual_shader` | Create and edit VisualShader graphs |
+| `game_terrain` | Create/modify terrain meshes from heightmap data |
+| `game_video` | Video playback control on a VideoStreamPlayer |
+| `manage_ci_pipeline` | Create/read GitHub Actions workflow for automated Godot exports |
 
-### Build & Export (1 tool)
+### Build & Export (2 tools)
 | Tool | Description |
 |------|-------------|
 | `export_project` | Export a Godot project using a preset |
+| `manage_docker_export` | Create Dockerfile for headless Godot export |
 
 ### Networking (4 tools)
 | Tool | Description |
@@ -562,13 +575,13 @@ The server listens on `127.0.0.1:9090` and accepts JSON commands over TCP when t
 |----------|-------------|
 | `GODOT_PATH` | Path to the Godot executable (overrides auto-detection) |
 | `DEBUG` | Set to `"true"` for detailed server-side logging |
-| `GODOT_MCP_ALLOWED_DIRS` | Optional. Restrict `run_project` to projects under these roots (`;`, `,`, or `:` separated). When unset, any project path is allowed. |
-| `GODOT_MCP_PROFILE` | Restrict the advertised/callable tool set to a named preset: `full` (default, all 157 tools), `minimal` (7 tools), or `dcproto` (17 tools). Ignored if `GODOT_MCP_TOOLS` is set. |
+| `GODOT_MCP_ALLOWED_DIRS` | Optional. Restrict `run_project` to projects under these roots (`;`, `,`, or `:` separated). When unset, any project path is allowed. Also the only real-filesystem roots `game_screenshot` may write to (`res://` and `user://` are always allowed). |
+| `GODOT_MCP_PROFILE` | Restrict the advertised/callable tool set to a named preset: `full` (default, all 161 tools), `minimal` (7 tools), or `dcproto` (21 tools). Ignored if `GODOT_MCP_TOOLS` is set. |
 | `GODOT_MCP_TOOLS` | Comma-separated explicit tool allowlist, e.g. `run_project,stop_project,game_eval`. Takes precedence over `GODOT_MCP_PROFILE`. |
 
 ### Tool profiles
 
-By default the server advertises its full 157-tool catalog to the calling model every session (~26K tokens), even though most projects only ever use a handful of them. Setting `GODOT_MCP_PROFILE` or `GODOT_MCP_TOOLS` trims both the `list_tools` response and tool dispatch to just the tools you actually need — calling a disabled tool returns a `TOOL_DISABLED` structured error instead of running it. Leaving both variables unset preserves today's behavior exactly (all 157 tools, no filtering). See `src/profiles.ts` for the preset definitions.
+By default the server advertises its full 161-tool catalog to the calling model every session (~26K tokens), even though most projects only ever use a handful of them. Setting `GODOT_MCP_PROFILE` or `GODOT_MCP_TOOLS` trims both the `list_tools` response and tool dispatch to just the tools you actually need — calling a disabled tool returns a `TOOL_DISABLED` structured error instead of running it. Leaving both variables unset preserves today's behavior exactly (all 161 tools, no filtering). See `src/profiles.ts` for the preset definitions.
 
 ## Architecture
 
@@ -596,8 +609,8 @@ The project uses [Vitest](https://vitest.dev/) with tests across 5 files:
 | File | Tests | What it covers |
 |------|-------|----------------|
 | `tests/utils.test.ts` | 31 | Parameter mappings, normalization, path validation, error responses, version detection |
-| `tests/tool-definitions.test.ts` | 165 | All 157 tools defined, schemas valid, names unique, descriptions < 80 chars |
-| `tests/handlers.test.ts` | 225 | Game command arg transforms, required-param validation, headless op path checks, source structure |
+| `tests/tool-definitions.test.ts` | 165 | All 161 tools defined, schemas valid, names unique, descriptions < 80 chars |
+| `tests/handlers.test.ts` | 229 | Game command arg transforms, required-param validation, headless op path checks, source structure |
 | `tests/dotnet.test.ts` | 20 | .NET feature flag, .csproj generation, C# script template generation, identifier validation |
 | `tests/validate-script.test.ts` | 12 | GDScript diagnostic parsing + git-changed file collection |
 
@@ -657,4 +670,4 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Credits
 
 - **Original project**: [godot-mcp](https://github.com/Coding-Solo/godot-mcp) by [Solomon Elias (Coding-Solo)](https://github.com/Coding-Solo) - provided the foundational MCP server architecture, headless operations system, and TCP interaction framework
-- **Extended by**: [Tugcan Topaloglu](https://github.com/tugcantopaloglu) - extended to 157 tools covering networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, node manipulation, signals, project creation, camera control, physics, and comprehensive type conversion
+- **Extended by**: [Tugcan Topaloglu](https://github.com/tugcantopaloglu) - extended to 161 tools covering networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, node manipulation, signals, project creation, camera control, physics, and comprehensive type conversion
